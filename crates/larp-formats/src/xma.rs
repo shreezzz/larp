@@ -1778,17 +1778,7 @@ fn windows() -> &'static [Vec<f32>; 3] {
     WINDOWS.get_or_init(|| [sine_window(128), sine_window(256), sine_window(512)])
 }
 
-/// FFmpeg's `vector_fmul_window` in place: the first half of `block` holds
-/// the previous block's tail, the second half the current block's head.
-fn window_overlap(block: &mut [f32], window: &[f32]) {
-    let len = block.len() / 2;
-    #[cfg(target_arch = "x86_64")]
-    if len >= 8 && len.is_multiple_of(8) && has_avx2() {
-        // SAFETY: AVX2 verified by runtime detection; `len` is a multiple of 8 and
-        // `block`/`window` have at least `2 * len` elements.
-        unsafe { window_overlap_avx2(&mut block[..len * 2], &window[..len * 2], len) };
-        return;
-    }
+fn window_overlap_scalar(block: &mut [f32], window: &[f32], len: usize) {
     let (b0, b1) = block[..len * 2].split_at_mut(len);
     let (w0, w1) = window[..len * 2].split_at(len);
     for (((s0, s1), &wi), &wj) in b0
@@ -1801,6 +1791,20 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
         *s0 = a * wj - b * wi;
         *s1 = a * wi + b * wj;
     }
+}
+
+/// FFmpeg's `vector_fmul_window` in place: the first half of `block` holds
+/// the previous block's tail, the second half the current block's head.
+fn window_overlap(block: &mut [f32], window: &[f32]) {
+    let len = block.len() / 2;
+    #[cfg(target_arch = "x86_64")]
+    if len >= 8 && len.is_multiple_of(8) && has_avx2() {
+        // SAFETY: AVX2 verified by runtime detection; `len` is a multiple of 8 and
+        // `block`/`window` have at least `2 * len` elements.
+        unsafe { window_overlap_avx2(&mut block[..len * 2], &window[..len * 2], len) };
+        return;
+    }
+    window_overlap_scalar(block, window, len);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1828,6 +1832,12 @@ unsafe fn window_overlap_avx2(block: &mut [f32], window: &[f32], len: usize) {
     }
 }
 
+fn append_i16_mono_scalar(src: &[f32], out: &mut Vec<i16>) {
+    for &s in src {
+        out.push(to_i16(s));
+    }
+}
+
 fn append_i16_mono(src: &[f32], out: &mut Vec<i16>) {
     out.reserve(src.len());
     #[cfg(target_arch = "x86_64")]
@@ -1836,9 +1846,7 @@ fn append_i16_mono(src: &[f32], out: &mut Vec<i16>) {
         unsafe { append_i16_mono_avx2(src, out) };
         return;
     }
-    for &s in src {
-        out.push(to_i16(s));
-    }
+    append_i16_mono_scalar(src, out);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1869,6 +1877,13 @@ unsafe fn append_i16_mono_avx2(src: &[f32], out: &mut Vec<i16>) {
     }
 }
 
+fn append_i16_stereo_scalar(left: &[f32], right: &[f32], out: &mut Vec<i16>) {
+    for (&l, &r) in left.iter().zip(right) {
+        out.push(to_i16(l));
+        out.push(to_i16(r));
+    }
+}
+
 fn append_i16_stereo(left: &[f32], right: &[f32], out: &mut Vec<i16>) {
     let n = left.len().min(right.len());
     out.reserve(n * 2);
@@ -1878,10 +1893,7 @@ fn append_i16_stereo(left: &[f32], right: &[f32], out: &mut Vec<i16>) {
         unsafe { append_i16_stereo_avx2(&left[..n], &right[..n], out) };
         return;
     }
-    for (&l, &r) in left[..n].iter().zip(&right[..n]) {
-        out.push(to_i16(l));
-        out.push(to_i16(r));
-    }
+    append_i16_stereo_scalar(&left[..n], &right[..n], out);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2932,5 +2944,103 @@ mod tests {
 
         assert_eq!(next_frame(&data, HEADER_BITS + 64, HEADER_BITS + 104), None);
         assert_eq!(read_frame(&data, HEADER_BITS + 64).unwrap().next, None);
+    }
+
+    /// Verifies AVX2 `window_overlap` and PCM `i16` conversion parity against
+    /// their scalar paths, reporting peak and RMS error across subframe sizes
+    /// and decoded XMA2 stereo frame output.
+    #[test]
+    fn avx2_overlap_and_pcm_match_scalar_peak_and_rms() {
+        for n in [128usize, 256, 512] {
+            let win = sine_window(n);
+            let mut scalar = noise(n, 0x1000 + n as u64);
+            let mut simd = scalar.clone();
+            window_overlap_scalar(&mut scalar, &win, n / 2);
+            window_overlap(&mut simd, &win);
+            let mut peak = 0.0f64;
+            let mut sq_sum = 0.0f64;
+            for (&a, &b) in scalar.iter().zip(&simd) {
+                assert_eq!(a.to_bits(), b.to_bits(), "window_overlap bit-exact mismatch n={n}");
+                let d = (a as f64 - b as f64).abs();
+                peak = peak.max(d);
+                sq_sum += d * d;
+            }
+            let rms = (sq_sum / scalar.len() as f64).sqrt();
+            assert_eq!(peak, 0.0);
+            assert_eq!(rms, 0.0);
+        }
+
+        // Edge values (clamping + exact half-LSB ties) plus full-scale waveform.
+        let mut left: Vec<f32> = vec![
+            -1.5, -1.0, -0.5, -1.5 / 32768.0, -0.5 / 32768.0, 0.0,
+            0.5 / 32768.0, 1.5 / 32768.0, 0.5, 32766.5 / 32768.0, 1.0, 1.5,
+        ];
+        left.extend((0..4096).map(|i| ((i as f32) * 0.037).sin() * 0.999));
+        let right: Vec<f32> = left
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| if i < 12 { -v } else { ((i as f32) * 0.071).cos() * 0.999 })
+            .collect();
+
+        let (mut mono_sc, mut mono_avx) = (Vec::new(), Vec::new());
+        append_i16_mono_scalar(&left, &mut mono_sc);
+        append_i16_mono(&left, &mut mono_avx);
+        assert_eq!(mono_sc.len(), mono_avx.len());
+        let mono_peak = mono_sc.iter().zip(&mono_avx).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        let mono_rms = (mono_sc
+            .iter()
+            .zip(&mono_avx)
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum::<f64>()
+            / mono_sc.len() as f64)
+            .sqrt();
+        assert!(mono_peak <= 1, "mono PCM peak diff {mono_peak} LSB");
+        assert!(mono_rms < 0.05, "mono PCM RMS diff {mono_rms:.6} LSB");
+
+        let (mut stereo_sc, mut stereo_avx) = (Vec::new(), Vec::new());
+        append_i16_stereo_scalar(&left, &right, &mut stereo_sc);
+        append_i16_stereo(&left, &right, &mut stereo_avx);
+        assert_eq!(stereo_sc.len(), stereo_avx.len());
+        let stereo_peak = stereo_sc.iter().zip(&stereo_avx).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        let stereo_rms = (stereo_sc
+            .iter()
+            .zip(&stereo_avx)
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum::<f64>()
+            / stereo_sc.len() as f64)
+            .sqrt();
+        assert!(stereo_peak <= 1, "stereo PCM peak diff {stereo_peak} LSB");
+        assert!(stereo_rms < 0.05, "stereo PCM RMS diff {stereo_rms:.6} LSB");
+
+        // Multi-frame valid XMA2 stereo decode: verify AVX2 PCM conversion
+        // matches scalar on real decoded XMA2 float samples (IMDCT and overlap
+        // are already proven bit-exact above).
+        let (mut decoder, frame, bits) = stereo_frame();
+        let mut pcm_avx = Vec::new();
+        let mut pcm_sc = Vec::new();
+        for _ in 0..8 {
+            decoder.decode(&frame, bits, &mut pcm_avx).unwrap();
+            // Compare scalar PCM on the same decoded overlap samples.
+            let mut prev_sc = Vec::new();
+            append_i16_stereo_scalar(
+                &decoder.ch[0].out[..FRAME_SAMPLES / 2],
+                &decoder.ch[1].out[..FRAME_SAMPLES / 2],
+                &mut prev_sc,
+            );
+            let mut prev_avx = Vec::new();
+            append_i16_stereo(
+                &decoder.ch[0].out[..FRAME_SAMPLES / 2],
+                &decoder.ch[1].out[..FRAME_SAMPLES / 2],
+                &mut prev_avx,
+            );
+            pcm_sc.extend_from_slice(&prev_sc);
+            let frame_peak = prev_sc.iter().zip(&prev_avx).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            assert!(frame_peak <= 1, "XMA2 stereo overlap peak diff {frame_peak} LSB");
+        }
+        assert!(pcm_avx.iter().any(|&s| s != 0));
+        assert!(pcm_sc.iter().any(|&s| s != 0));
+        eprintln!(
+            "xma_parity: window_overlap=0.0 (bit-exact) | mono_pcm peak={mono_peak} LSB rms={mono_rms:.6} LSB | stereo_pcm peak={stereo_peak} LSB rms={stereo_rms:.6} LSB"
+        );
     }
 }

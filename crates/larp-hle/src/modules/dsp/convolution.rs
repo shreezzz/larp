@@ -343,13 +343,20 @@ unsafe fn convolve_partitions_avx2_fma(
 }
 
 #[cfg(test)]
-fn convolve_partitions(dst: &mut Spectrum, ring: &[Spectrum], ir: &[Spectrum], head: usize) {
+fn convolve_partitions(
+    dst: &mut Spectrum,
+    ring: &[Spectrum],
+    ir: &[Spectrum],
+    head: usize,
+    active_ir: Option<&[u32]>,
+) {
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() {
         // SAFETY: AVX2 and FMA verified by runtime CPU feature detection.
-        unsafe { convolve_partitions_avx2_fma(dst, ring, ir, head, None) };
+        unsafe { convolve_partitions_avx2_fma(dst, ring, ir, head, active_ir) };
         return;
     }
+    let _ = active_ir;
     convolve_partitions_scalar(dst, ring, ir, head);
 }
 
@@ -740,18 +747,46 @@ impl ConvolutionState {
         })
     }
 
-    pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
-        let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
-
+    fn process_scalar(&mut self, input: &[f32; BLOCK_SIZE], output: &mut [f32; BLOCK_SIZE], gains: [f32; 2]) {
         let plan = fft_plan();
         let n = self.num_partitions;
         let head = self.ring_head;
         let gain_start = gains[0];
         let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
 
+        pack_zero_padded_input(input, &mut self.fft_buf, plan);
+        fft1024::<false, true>(&mut self.fft_buf, plan);
+        r2c_unpack(&self.fft_buf, &mut self.ring[head], plan);
+
+        convolve_partitions_scalar(&mut self.fft_buf, &self.ring[..n], &self.ir_partitions[..n], head);
+        self.ring_head = ring_next(head, n);
+
+        c2r_pack(&mut self.fft_buf, plan);
+        bit_reverse_swap(&mut self.fft_buf, plan);
+        fft1024::<true, false>(&mut self.fft_buf, plan);
+
+        for j in 0..CFFT_HALF {
+            let i0 = 2 * j;
+            let i1 = i0 + 1;
+            let g0 = gain_start + gain_step * (i0 as f32);
+            let g1 = gain_start + gain_step * (i1 as f32);
+            output[i0] = self.fft_buf.re[CFFT_HALF + j] * IFFT_SCALE * g0;
+            output[i1] = self.fft_buf.im[CFFT_HALF + j] * IFFT_SCALE * g1;
+        }
+    }
+
+    pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
+        let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
+
         #[cfg(target_arch = "x86_64")]
         if has_avx2_fma() {
+            let plan = fft_plan();
+            let n = self.num_partitions;
+            let head = self.ring_head;
+            let gain_start = gains[0];
+            let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+
             pack_zero_padded_input(input, &mut self.fft_buf, plan);
             // SAFETY: AVX2 and FMA verified by runtime CPU feature detection; `head < n`.
             unsafe {
@@ -773,25 +808,7 @@ impl ConvolutionState {
             return;
         }
 
-        pack_zero_padded_input(input, &mut self.fft_buf, plan);
-        fft1024::<false, true>(&mut self.fft_buf, plan);
-        r2c_unpack(&self.fft_buf, &mut self.ring[head], plan);
-
-        convolve_partitions_scalar(&mut self.fft_buf, &self.ring[..n], &self.ir_partitions[..n], head);
-        self.ring_head = ring_next(head, n);
-
-        c2r_pack(&mut self.fft_buf, plan);
-        bit_reverse_swap(&mut self.fft_buf, plan);
-        fft1024::<true, false>(&mut self.fft_buf, plan);
-
-        for j in 0..CFFT_HALF {
-            let i0 = 2 * j;
-            let i1 = i0 + 1;
-            let g0 = gain_start + gain_step * (i0 as f32);
-            let g1 = gain_start + gain_step * (i1 as f32);
-            output[i0] = self.fft_buf.re[CFFT_HALF + j] * IFFT_SCALE * g0;
-            output[i1] = self.fft_buf.im[CFFT_HALF + j] * IFFT_SCALE * g1;
-        }
+        self.process_scalar(input, output, gains);
     }
 }
 
@@ -888,43 +905,215 @@ mod tests {
         assert!(output.iter().all(|&s| s.abs() < 1e-6));
     }
 
+    fn peak_and_rms_error(reference: &[f32], candidate: &[f32]) -> (f64, f64, f64, f64) {
+        assert_eq!(reference.len(), candidate.len());
+        let mut peak_err = 0.0f64;
+        let mut peak_ref = 0.0f64;
+        let mut sq_err = 0.0f64;
+        let mut sq_ref = 0.0f64;
+        for (&r, &c) in reference.iter().zip(candidate) {
+            let rf = f64::from(r);
+            let cf = f64::from(c);
+            let e = (rf - cf).abs();
+            peak_err = peak_err.max(e);
+            peak_ref = peak_ref.max(rf.abs());
+            sq_err += e * e;
+            sq_ref += rf * rf;
+        }
+        let n = reference.len().max(1) as f64;
+        let rms_err = (sq_err / n).sqrt();
+        let rms_ref = (sq_ref / n).sqrt().max(1e-12);
+        (peak_err, peak_err / peak_ref.max(1e-12), rms_err, rms_err / rms_ref)
+    }
+
     #[test]
     fn convolve_partitions_simd_matches_scalar() {
-        let n = 12usize;
+        // `XDspConnectWithMaximumStreamLimit` caps `ir_seconds <= 0x80` (128 s),
+        // which at 48 kHz / 1024-sample blocks is 6,000 partitions.
         let mut seed = 0x1234_5678_9ABC_DEF0u64;
         let mut next_f32 = || {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             (((seed >> 40) as i32) as f32) / (1i32 << 23) as f32 - 1.0
         };
-        let mut ring = vec![Spectrum::ZERO; n];
-        let mut ir = vec![Spectrum::ZERO; n];
-        for k in 0..n {
-            for b in 0..HALF_BINS {
-                ring[k].re[b] = next_f32();
-                ring[k].im[b] = next_f32();
-                ir[k].re[b] = next_f32();
-                ir[k].im[b] = next_f32();
+        for &(n, sparse) in &[
+            (1usize, false),
+            (2, false),
+            (12, false),
+            (64, false),
+            (257, false),
+            (257, true),
+            (1024, false),
+            (1024, true),
+            (6000, false),
+        ] {
+            let scale = 1.0 / (n as f32).sqrt();
+            let mut ring = vec![Spectrum::ZERO; n];
+            let mut ir = vec![Spectrum::ZERO; n];
+            let mut active = Vec::new();
+            for k in 0..n {
+                let zero_part = sparse && (k % 3 == 1);
+                if !zero_part {
+                    active.push(k as u32);
+                }
+                for b in 0..HALF_BINS {
+                    ring[k].re[b] = next_f32();
+                    ring[k].im[b] = next_f32();
+                    if !zero_part {
+                        ir[k].re[b] = next_f32() * scale;
+                        ir[k].im[b] = next_f32() * scale;
+                    }
+                }
             }
+            let active_ir = sparse.then_some(active.as_slice());
+            let heads: &[usize] = if n == 1 { &[0] } else { &[0, n / 2, n - 1] };
+            let mut worst_peak = 0.0f64;
+            let mut worst_rel_peak = 0.0f64;
+            let mut worst_rms = 0.0f64;
+            let mut worst_rel_rms = 0.0f64;
+            for &head in heads {
+                let mut scalar = Spectrum::ZERO;
+                let mut simd = Spectrum::ZERO;
+                convolve_partitions_scalar(&mut scalar, &ring, &ir, head);
+                convolve_partitions(&mut simd, &ring, &ir, head, active_ir);
+                let (p_re, rp_re, r_re, rr_re) = peak_and_rms_error(&scalar.re, &simd.re);
+                let (p_im, rp_im, r_im, rr_im) = peak_and_rms_error(&scalar.im, &simd.im);
+                worst_peak = worst_peak.max(p_re).max(p_im);
+                worst_rel_peak = worst_rel_peak.max(rp_re).max(rp_im);
+                worst_rms = worst_rms.max(r_re).max(r_im);
+                worst_rel_rms = worst_rel_rms.max(rr_re).max(rr_im);
+            }
+            eprintln!(
+                "mac_parity n={n:4} sparse={sparse:<5}: peak={worst_peak:.3e} (rel {worst_rel_peak:.3e}), rms={worst_rms:.3e} (rel {worst_rel_rms:.3e})"
+            );
+            assert!(
+                worst_rel_peak < 5e-5,
+                "n={n} sparse={sparse} peak error too high: {worst_peak:.3e} (rel {worst_rel_peak:.3e})"
+            );
+            assert!(
+                worst_rel_rms < 2e-5,
+                "n={n} sparse={sparse} RMS error too high: {worst_rms:.3e} (rel {worst_rel_rms:.3e})"
+            );
         }
-        for head in [0, 5, n - 1] {
-            let mut scalar = Spectrum::ZERO;
-            let mut simd = Spectrum::ZERO;
-            convolve_partitions_scalar(&mut scalar, &ring, &ir, head);
-            convolve_partitions(&mut simd, &ring, &ir, head);
-            for b in 0..HALF_BINS {
-                assert!(
-                    (scalar.re[b] - simd.re[b]).abs() < 1e-5,
-                    "head={head} bin={b} re mismatch: scalar={} simd={}",
-                    scalar.re[b],
-                    simd.re[b]
-                );
-                assert!(
-                    (scalar.im[b] - simd.im[b]).abs() < 1e-5,
-                    "head={head} bin={b} im mismatch: scalar={} simd={}",
-                    scalar.im[b],
-                    simd.im[b]
-                );
+    }
+
+    /// End-to-end scalar vs AVX2+FMA parity across representative and maximum
+    /// supported IR lengths (`12..=6000` partitions, up to `ir_seconds = 0x80`
+    /// at 48 kHz) driven by real XMA2-decoded stereo audio blocks.
+    #[test]
+    fn convolution_long_ir_avx2_matches_scalar_on_xma_fixture() {
+        // Valid 552-bit stereo XMA2 frame (512 samples/ch, 48 kHz; exercises
+        // tile header, scale factors, vec4 + run-level coeffs, stereo transform,
+        // IMDCT, and overlap-add). Decoded repeatedly to build a multi-block
+        // 48 kHz audio fixture without shipping any external game assets.
+        const XMA2_STEREO_FRAME: [u8; 69] = [
+            4, 81, 0, 1, 226, 2, 0, 0, 255, 255, 254, 127, 255, 255, 65, 80, 84, 21, 5, 65, 80,
+            84, 21, 5, 65, 80, 84, 21, 5, 65, 80, 84, 21, 5, 18, 73, 36, 146, 73, 36, 171, 65,
+            80, 84, 21, 5, 65, 80, 84, 21, 5, 65, 80, 84, 21, 5, 65, 80, 84, 21, 5, 18, 73, 36,
+            146, 73, 36, 171, 0,
+        ];
+        const XMA2_FRAME_BITS: usize = 552;
+
+        let mut xma_dec = larp_formats::xma::Decoder::new(2, 48_000);
+        let mut pcm_i16 = Vec::new();
+        for _ in 0..24 {
+            xma_dec
+                .decode(&XMA2_STEREO_FRAME, XMA2_FRAME_BITS, &mut pcm_i16)
+                .expect("valid XMA2 stereo frame");
+        }
+        // Extract the active stereo right channel as normalized f32 blocks.
+        let xma_mono: Vec<f32> = pcm_i16
+            .chunks_exact(2)
+            .map(|lr| f32::from(lr[1]) / 32768.0)
+            .collect();
+        assert!(xma_mono.len() >= 12 * BLOCK_SIZE);
+        assert!(xma_mono.iter().any(|&s| s.abs() > 0.05));
+
+        let gain_schedule = [
+            [1.0f32, 1.0],
+            [0.25, 0.75],
+            [0.9, 0.4],
+            [0.6, 1.0],
+        ];
+
+        for &(num_partitions, sparse) in &[
+            (12usize, false),
+            (64, false),
+            (257, false),
+            (257, true),
+            (1024, false),
+            (6000, false),
+        ] {
+            // Exponentially decaying reverb IR (realistic hall tail + unit energy).
+            let mut ir = make_random_ir(num_partitions, 0xD00D_0000 + num_partitions as u64);
+            for p in 0..num_partitions {
+                let decay = (-3.0 * (p as f32) / (num_partitions as f32)).exp();
+                let slice = &mut ir[p * FFT_SIZE..(p + 1) * FFT_SIZE];
+                if sparse && p % 4 == 2 {
+                    slice.fill(0.0);
+                } else {
+                    for v in slice {
+                        *v *= decay;
+                    }
+                }
             }
+            if ir[(num_partitions - 1) * FFT_SIZE].to_bits() == IR_SENTINEL {
+                ir[(num_partitions - 1) * FFT_SIZE] = 0.0;
+            }
+
+            let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+            let mut conv_simd = ConvolutionState::from_desc(&desc).expect("simd conv");
+            let mut conv_scalar = ConvolutionState::from_desc(&desc).expect("scalar conv");
+
+            // Pre-populate the entire delay ring with realistic XMA-derived spectra
+            // so even a 6,000-partition IR exercises full accumulation across all
+            // partitions on every processed block.
+            let mut seed_blocks = Vec::with_capacity(8);
+            for b in 0..8 {
+                let src = &xma_mono[(b + 1) * BLOCK_SIZE..(b + 2) * BLOCK_SIZE];
+                let mut spec = Spectrum::ZERO;
+                let mut buf = Spectrum::ZERO;
+                let plan = fft_plan();
+                let block: &[f32; BLOCK_SIZE] = src.try_into().unwrap();
+                pack_zero_padded_input(block, &mut buf, plan);
+                fft1024::<false, true>(&mut buf, plan);
+                r2c_unpack(&buf, &mut spec, plan);
+                seed_blocks.push(spec);
+            }
+            for p in 0..num_partitions {
+                conv_simd.ring[p] = seed_blocks[p % seed_blocks.len()].clone();
+                conv_scalar.ring[p] = seed_blocks[p % seed_blocks.len()].clone();
+            }
+            conv_simd.ring_head = num_partitions / 2;
+            conv_scalar.ring_head = num_partitions / 2;
+
+            let mut all_scalar = Vec::with_capacity(8 * BLOCK_SIZE);
+            let mut all_simd = Vec::with_capacity(8 * BLOCK_SIZE);
+            let mut out_simd = [0.0f32; BLOCK_SIZE];
+            let mut out_scalar = [0.0f32; BLOCK_SIZE];
+            for b in 0..8 {
+                let src: &[f32; BLOCK_SIZE] = xma_mono[(b + 2) * BLOCK_SIZE..(b + 3) * BLOCK_SIZE]
+                    .try_into()
+                    .unwrap();
+                let gains = gain_schedule[b % gain_schedule.len()];
+                conv_simd.process(src, &mut out_simd, gains);
+                conv_scalar.process_scalar(src, &mut out_scalar, gains);
+                all_simd.extend_from_slice(&out_simd);
+                all_scalar.extend_from_slice(&out_scalar);
+            }
+
+            let (peak, rel_peak, rms, rel_rms) = peak_and_rms_error(&all_scalar, &all_simd);
+            let snr_db = if rel_rms > 0.0 { -20.0 * rel_rms.log10() } else { f64::INFINITY };
+            eprintln!(
+                "e2e_xma_parity n={num_partitions:4} sparse={sparse:<5}: peak={peak:.3e} (rel {rel_peak:.3e}), rms={rms:.3e} (rel {rel_rms:.3e}, SNR={snr_db:.1} dB)"
+            );
+            assert!(
+                rel_peak < 5e-5,
+                "e2e n={num_partitions} sparse={sparse} peak error {peak:.3e} (rel {rel_peak:.3e})"
+            );
+            assert!(
+                rel_rms < 2e-5,
+                "e2e n={num_partitions} sparse={sparse} RMS error {rms:.3e} (rel {rel_rms:.3e})"
+            );
         }
     }
 
