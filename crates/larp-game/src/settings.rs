@@ -41,6 +41,14 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// HDR10 output (`larp_gpu::hdr`): 0 off, 1 on.
+    HdrOutput,
+    /// The SDR picture's white on an HDR10 output, in nits
+    /// (`larp_gpu::hdr`): 80 to 500.
+    HdrPaperWhite,
+    /// The peak luminance the title is told the display has, in nits
+    /// (`larp_gpu::hdr`): 200 to 10000.
+    HdrPeakNits,
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -60,6 +68,12 @@ pub enum Target {
     /// The title's vignette (`larp_hle::screenfx`): 0 left out, 1 as the
     /// title draws it.
     Vignette,
+    /// The title's film grain (`larp_hle::screenfx`): 0 left out, 1 as the
+    /// title draws it.
+    FilmGrain,
+    /// The title's lens flares (`larp_hle::screenfx`): 0 left out, 1 as
+    /// the title draws them.
+    LensFlares,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -80,6 +94,9 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::HdrOutput => Some("off"),
+            Target::HdrPaperWhite => Some("150 nits"),
+            Target::HdrPeakNits => Some("the display's own"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -89,7 +106,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
-            Target::Vignette => Some("on"),
+            Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
         }
     }
 
@@ -105,12 +122,17 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::HdrOutput
+            | Target::HdrPaperWhite
+            | Target::HdrPeakNits
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
+            | Target::FilmGrain
+            | Target::LensFlares
             | Target::Language => false,
         }
     }
@@ -250,7 +272,8 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
 /// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// fields (the title is told of an HDR display by the layer, `hdr` below,
+/// not by its settings block).
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
@@ -406,6 +429,54 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_EXPOSURE"),
     },
     Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR10 output",
+        about: "The picture as HDR10 on a display Windows has in HDR mode; the title then makes its own HDR picture. Off is the SDR picture.",
+        target: Target::HdrOutput,
+        choices: SWITCH,
+        when: When::Start("the display is told to the title, and the swap chain's colour space chosen, once at start"),
+        env: Some("LARP_HDR"),
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR paper white (nits)",
+        about: "How bright the SDR parts (the HUD and the menus) are on an HDR10 output. Works immediately without restarting.",
+        target: Target::HdrPaperWhite,
+        choices: &[
+            c("80", 80.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("150", 150.0),
+            c("203", 203.0),
+            c("250", 250.0),
+            c("300", 300.0),
+            c("400", 400.0),
+            c("500", 500.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
+    },
+    Setting {
+        key: "hdr_peak_nits",
+        page: Page::Picture,
+        label: "HDR peak brightness (nits)",
+        about: "The display's peak brightness as the title is told it, which its HDR tone mapping aims at. Default is what the display reports.",
+        target: Target::HdrPeakNits,
+        choices: &[
+            c("400", 400.0),
+            c("600", 600.0),
+            c("800", 800.0),
+            c("1000", 1000.0),
+            c("1500", 1500.0),
+            c("2000", 2000.0),
+            c("4000", 4000.0),
+        ],
+        when: When::Start("the display is told to the title once, at start"),
+        env: Some("LARP_HDR_MAX_NITS"),
+    },
+    Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
@@ -473,7 +544,27 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::Vignette,
         choices: SWITCH,
         when: When::Now,
-        env: None,
+        env: Some("LARP_VIGNETTE"),
+    },
+    Setting {
+        key: "film_grain",
+        page: Page::Picture,
+        label: "Film grain",
+        about: "Experimental: the noise the title lays over the picture. Off removes it. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::FilmGrain,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FILM_GRAIN"),
+    },
+    Setting {
+        key: "lens_flares",
+        page: Page::Picture,
+        label: "Lens flares",
+        about: "Experimental: the flares bright lights and the sun leave on the lens. Off removes them. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::LensFlares,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_LENS_FLARES"),
     },
     Setting {
         key: "scaling_mode",
@@ -518,7 +609,7 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x56C, Kind::Bool),
         choices: SWITCH,
         when: When::Reset,
-        env: None,
+        env: Some("LARP_MOTION_BLUR"),
     },
     Setting {
         key: "motion_blur_limit",
@@ -654,6 +745,62 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("texture_level_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod picture_effect_tests {
+    use super::{Kind, SETTINGS, Setting, Target, When};
+
+    fn option(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no option"))
+    }
+
+    #[test]
+    fn the_screen_effects_are_switches_with_a_variable_each() {
+        for (key, target, var) in [
+            ("vignette", Target::Vignette, "LARP_VIGNETTE"),
+            ("film_grain", Target::FilmGrain, "LARP_FILM_GRAIN"),
+            ("lens_flares", Target::LensFlares, "LARP_LENS_FLARES"),
+        ] {
+            let s = option(key);
+            assert_eq!(s.target, target);
+            assert_eq!(s.env, Some(var));
+            assert_eq!(s.when, When::Now);
+            assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+            // Left at default, the effect is as the title draws it.
+            assert_eq!(target.layer_default(), Some("on"));
+            assert!(!target.in_block());
+        }
+    }
+
+    #[test]
+    fn motion_blur_is_the_titles_own_field_and_has_a_variable() {
+        let s = option("motion_blur");
+        assert_eq!(s.target, Target::Field { at: 0x56C, kind: Kind::Bool });
+        assert_eq!(s.env, Some("LARP_MOTION_BLUR"));
+        // A field's default is the title's value.
+        assert_eq!(s.target.layer_default(), None);
+    }
+
+    #[test]
+    fn the_hdr_rows_are_the_variables_and_their_ranges() {
+        let hdr = option("hdr");
+        assert_eq!((hdr.target, hdr.env), (Target::HdrOutput, Some("LARP_HDR")));
+        assert!(matches!(hdr.when, When::Start(_)));
+        assert_eq!(hdr.target.layer_default(), Some("off"));
+        let white = option("hdr_paper_white");
+        assert_eq!((white.target, white.env, white.when), (Target::HdrPaperWhite, Some("LARP_HDR_PAPER_WHITE"), When::Now));
+        assert!(white.choices.iter().all(|c| (80.0..=500.0).contains(&c.value)));
+        // The default the layer has with nothing set is among the choices.
+        assert!(white.choices.iter().any(|c| c.value == 150.0));
+        let peak = option("hdr_peak_nits");
+        assert_eq!((peak.target, peak.env), (Target::HdrPeakNits, Some("LARP_HDR_MAX_NITS")));
+        assert!(matches!(peak.when, When::Start(_)));
+        assert!(peak.choices.iter().all(|c| (200.0..=10_000.0).contains(&c.value)));
+        for s in [hdr, white, peak] {
+            assert!(!s.target.in_block());
+        }
+    }
+}
 
 #[cfg(test)]
 mod renamed_tests {
