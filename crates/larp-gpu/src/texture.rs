@@ -162,7 +162,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
+    let written = crate::resource::host_copy(source).is_some_and(|copy| list.uses(source, &copy, COPY_SOURCE));
     if !first && !written {
         return true;
     }

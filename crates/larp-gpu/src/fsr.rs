@@ -23,7 +23,7 @@
 //! transparency masks, left as its mask pass wrote them,
 //! `gctx_ffx_dispatch_pass_q`) is moved for the
 //! dispatch and back by a transition of the title's kind
-//! ([`crate::barriers::title_transition`]). Not known, the SDK having no
+//! ([`crate::barriers::title_transitions`]). Not known, the SDK having no
 //! backend source: whether the runtime records barriers of its own on what
 //! it is handed.
 
@@ -415,13 +415,26 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // the runtime's use; else moved for the dispatch (module comment).
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
         let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
+            .filter(|&i| !named[i].is_null() && crate::resource::host_copy(named[i]).is_some())
             .filter(|&i| title.resources[i].state & needs(i) == 0)
             .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
             .collect();
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+        let mut transitions = [crate::barriers::Transition {
+            resource: 0,
+            subresource: u32::MAX,
+            before: 0,
+            after: 0,
+        }; 7];
+        for (t, &(i, before, after)) in transitions.iter_mut().zip(&moved) {
+            *t = crate::barriers::Transition {
+                resource: named[i] as usize,
+                subresource: u32::MAX,
+                before,
+                after,
+            };
         }
+        let transitions = &mut transitions[..moved.len()];
+        crate::barriers::title_transitions(list, transitions);
         let host: Vec<_> = (0..7)
             .map(|i| match i {
                 OUTPUT => crate::dlss::output_resource(list, named[i]),
@@ -465,9 +478,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+        for t in transitions.iter_mut() {
+            std::mem::swap(&mut t.before, &mut t.after);
         }
+        crate::barriers::title_transitions(list, transitions);
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);

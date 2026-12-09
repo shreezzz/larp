@@ -116,7 +116,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: std::sync::Mutex<Box<crate::draw::State>>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -266,7 +266,7 @@ pub(crate) struct Detached {
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    _state: Option<Box<crate::draw::State>>,
 }
 
 impl Detached {
@@ -291,7 +291,7 @@ unsafe impl Send for Idle {}
 /// command allocators and two lists, and for four in ten a budget and an
 /// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
 /// graphics kernel's time to free them).
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+static IDLE: std::sync::Mutex<([Vec<Idle>; 2], u64)> = std::sync::Mutex::new(([Vec::new(), Vec::new()], 0));
 
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
@@ -309,31 +309,54 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync::Mutex::new(Vec::new());
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
+fn spare_state() -> Box<crate::draw::State> {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
+/// The host allocator kind (`crate::allocators`) for a title command list of
+/// `kind` (`D3D12_COMMAND_LIST_TYPE`).
+fn alloc_kind_for(kind: u32) -> usize {
+    if crate::queues::for_kind(kind) == crate::queues::COMPUTE && crate::queues::async_compute() {
+        crate::allocators::COMPUTE
+    } else {
+        crate::allocators::DIRECT
+    }
+}
+
+fn idle_bucket(alloc_kind: usize) -> usize {
+    usize::from(alloc_kind == crate::allocators::COMPUTE)
+}
+
+fn list_alloc_kind(this: This) -> usize {
+    if this.is_null() {
+        return crate::allocators::DIRECT;
+    }
+    // SAFETY: the title passes one of our lists; `kind` is immutable after creation.
+    let list = unsafe { &*this.cast::<List>() };
+    alloc_kind_for(list.kind)
+}
+
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<crate::host::HostList> {
+fn idle_list(alloc_kind: usize) -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
+    let Idle(list, bytes) = idle.0[idle_bucket(alloc_kind)].pop()?;
     idle.1 -= bytes;
     Some(list)
 }
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+fn fresh_list(alloc_kind: usize) -> Option<crate::host::HostList> {
+    match idle_list(alloc_kind) {
         Some(list) => {
             list.open();
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list().ok()?;
+            let mut list = h.new_list_for(alloc_kind).ok()?;
             list.mark_title();
             Some(list)
         }),
@@ -344,10 +367,10 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
+fn spare_list(alloc_kind: usize) -> Option<crate::host::HostList> {
+    idle_list(alloc_kind).or_else(|| {
         crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list().ok()?;
+            let mut list = h.new_closed_list_for(alloc_kind).ok()?;
             list.mark_title();
             Some(list)
         })
@@ -361,14 +384,27 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if crate::perf_flags::opt_list_reuse() {
-        let mut states = Vec::with_capacity(lists.len());
-        let mut to_idle = Vec::with_capacity(lists.len());
-        let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+        const INLINE: usize = 8;
+        let mut inline_states: [Option<Box<crate::draw::State>>; INLINE] = [const { None }; INLINE];
+        let mut inline_states_len = 0usize;
+        let mut extra_states: Vec<Box<crate::draw::State>> = Vec::new();
+        let mut inline_idle: [Option<(crate::host::HostList, u64)>; INLINE] = [const { None }; INLINE];
+        let mut inline_idle_len = 0usize;
+        let mut extra_idle: Vec<(crate::host::HostList, u64)> = Vec::new();
+        let idle_len = {
+            let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            idle.0[0].len() + idle.0[1].len()
+        };
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
                 state.clear();
-                states.push(state);
+                if inline_states_len < INLINE {
+                    inline_states[inline_states_len] = Some(state);
+                    inline_states_len += 1;
+                } else {
+                    extra_states.push(state);
+                }
             }
             drop(_uploads);
             if !ran.contains(&i) {
@@ -383,12 +419,26 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
             host.release();
             let bytes = host.scratch_kept();
-            to_idle.push((host, bytes));
+            if inline_idle_len < INLINE {
+                inline_idle[inline_idle_len] = Some((host, bytes));
+                inline_idle_len += 1;
+            } else {
+                extra_idle.push((host, bytes));
+            }
             projected += 1;
         }
-        if !states.is_empty() {
+        if inline_states_len > 0 || !extra_states.is_empty() {
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            for state in states {
+            for slot in &mut inline_states[..inline_states_len] {
+                if let Some(state) = slot.take() {
+                    if spare.len() < IDLE_MOST.0 {
+                        spare.push(state);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            for state in extra_states {
                 if spare.len() < IDLE_MOST.0 {
                     spare.push(state);
                 } else {
@@ -396,16 +446,26 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 }
             }
         }
-        if !to_idle.is_empty() {
+        if inline_idle_len > 0 || !extra_idle.is_empty() {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            for (host, bytes) in to_idle {
-                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-                    idle.0.push(Idle(host, bytes));
+            let mut push_idle = |host: crate::host::HostList, bytes: u64| {
+                let total = idle.0[0].len() + idle.0[1].len();
+                if total < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                    let bucket = idle_bucket(host.alloc_kind());
+                    idle.0[bucket].push(Idle(host, bytes));
                     idle.1 += bytes;
                 } else {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 }
+            };
+            for slot in &mut inline_idle[..inline_idle_len] {
+                if let Some((host, bytes)) = slot.take() {
+                    push_idle(host, bytes);
+                }
+            }
+            for (host, bytes) in extra_idle {
+                push_idle(host, bytes);
             }
         }
         return;
@@ -426,18 +486,22 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-            continue;
+        {
+            let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.0[0].len() + idle.0[1].len() >= IDLE_MOST.0 {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                continue;
+            }
         }
         // As the title's reset does: what the list kept for its commands
         // goes; and its allocators' leases.
         host.release();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+        if idle.0[0].len() + idle.0[1].len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+            let bucket = idle_bucket(host.alloc_kind());
+            idle.0[bucket].push(Idle(host, bytes));
             idle.1 += bytes;
         } else {
             #[cfg(feature = "diagnostics")]
@@ -469,7 +533,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// list too ([`end_at_write`]), so that a waiter goes behind what was
 /// recorded before the write and nothing after it.
 fn cut(this: This, wait: ValueWait) {
-    cut_with(this, wait, crate::pix::forward_enabled(), fresh_list);
+    let alloc_kind = list_alloc_kind(this);
+    cut_with(this, wait, crate::pix::forward_enabled(), || fresh_list(alloc_kind));
 }
 
 fn cut_with(
@@ -571,13 +636,14 @@ fn waited(address: u64, bytes: usize) -> bool {
 /// places. Without a new host list the write stays in the host list it was
 /// recorded in and counts when that one has run (said once, counted).
 fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
+    let alloc_kind = list_alloc_kind(this);
     end_at_write_with(
         this,
         address,
         what,
         bytes,
         crate::pix::forward_enabled(),
-        fresh_list,
+        || fresh_list(alloc_kind),
     );
 }
 
@@ -701,12 +767,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(fresh) = spare_list(alloc_kind_for(list.kind)) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -796,12 +862,12 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(fresh) = spare_list(alloc_kind_for(list.kind)) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -911,7 +977,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().and_then(|h| match h.new_list_for(alloc_kind_for(kind)) {
             Ok(mut list) => {
                 list.mark_title();
                 Some(list)
@@ -922,7 +988,7 @@ fn new_list(
             }
         }),
         state: {
-            let mut state = crate::draw::State::default();
+            let mut state = Box::new(crate::draw::State::default());
             state.set_pipeline(pipeline);
             std::sync::Mutex::new(state)
         },
@@ -1017,16 +1083,19 @@ pub(crate) struct Barrier {
 
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
-/// recorded here as the texture barrier it stands for
-/// (`crate::barriers::title_transition`).
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+/// pushed to `transitions`, recorded by the caller as the texture barriers
+/// they stand for (`crate::barriers::title_transitions`).
+fn host_barrier(
+    b: &Barrier,
+    transitions: &mut Vec<crate::barriers::Transition>,
+) -> Option<Barrier> {
     use windows::core::Interface;
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
     // resource on the host, which is every resource. A texture of the
     // layer's own (an object at a loaded handle) is named as it is.
     let host = |r: This| -> Option<This> {
-        let (copy, _) = crate::resource::host_side(r)?;
+        let copy = crate::resource::host_copy(r)?;
         Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
     };
     match b.kind {
@@ -1036,9 +1105,14 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             if b.flags & BEGIN_ONLY != 0 {
                 return None;
             }
-            if crate::resource::host_side(b.first).is_some() {
+            if crate::resource::host_copy(b.first).is_some() {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+                transitions.push(crate::barriers::Transition {
+                    resource: b.first as usize,
+                    subresource,
+                    before,
+                    after: b.last as u32,
+                });
             }
             None
         }
@@ -1091,10 +1165,19 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        thread_local! {
+            static TRANSITIONS: std::cell::RefCell<Vec<crate::barriers::Transition>> =
+                Default::default();
+        }
+        let mut host: Vec<Barrier> = TRANSITIONS.with_borrow_mut(|transitions| {
+            transitions.clear();
+            let host = barriers
+                .iter()
+                .filter_map(|b| host_barrier(b, transitions))
+                .collect();
+            crate::barriers::title_transitions(list, transitions);
+            host
+        });
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -1131,7 +1214,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// texture.
 #[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
-    if let Some((copy, _)) = crate::resource::host_side(resource) {
+    if let Some(copy) = crate::resource::host_copy(resource) {
         list.uses(resource, &copy, state);
     }
 }
@@ -1216,7 +1299,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::copy_buffers_before(list, &[&from.buffer, &to.buffer]);
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
@@ -1240,7 +1323,8 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    crate::barriers::copy_buffers_after(list, &to.buffer);
+    list.note_work(crate::barriers::WORK_COPY, false);
     true
 }
 
@@ -1304,6 +1388,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         // SAFETY: an open list and live textures.
         unsafe { list.list.CopyResource(to, from) };
+        list.note_work(crate::barriers::WORK_COPY, false);
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -1470,6 +1555,7 @@ extern "system" fn copy_texture_region(
             host_box,
         )
     };
+    list.note_work(crate::barriers::WORK_COPY, false);
 }
 
 /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
@@ -1494,7 +1580,8 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::copy_buffers_before(list, &[&shadow.buffer]);
+    list.note_work(crate::barriers::WORK_COPY, false);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
@@ -1696,11 +1783,8 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -1718,15 +1802,15 @@ extern "system" fn resolve(
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
-                // The console clips a larger source to the destination.
+            } else {
+                // The console clips a larger source to the destination (`list7` inherits List1).
                 let rect = RECT {
                     left: 0,
                     top: 0,
                     right: a.Width.min(b.Width) as i32,
                     bottom: a.Height.min(b.Height) as i32,
                 };
-                list1.ResolveSubresourceRegion(
+                list.list7.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
@@ -1739,6 +1823,7 @@ extern "system" fn resolve(
                 );
             }
         }
+        list.note_work(crate::barriers::WORK_3D, false);
     }
 }
 
@@ -1794,6 +1879,7 @@ extern "system" fn clear_rtv(
         uses(list, record.resource, RENDER_TARGET);
         list.list.ClearRenderTargetView(rtv, color, rects);
     }
+    list.note_work(crate::barriers::WORK_3D, false);
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
@@ -1847,6 +1933,7 @@ extern "system" fn clear_dsv(
         list.list
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
     };
+    list.note_work(crate::barriers::WORK_3D, false);
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
@@ -2137,6 +2224,17 @@ mod state {
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+    }
+    /// `RSSetShadingRate(base rate, combiners)`: the combiners are null (both
+    /// pass-through) or two `D3D12_SHADING_RATE_COMBINER`s.
+    pub(super) extern "system" fn shading_rate(this: This, base_rate: u32, combiners: *const [u32; 2]) {
+        // SAFETY: null, or two dwords of the title's.
+        let combiners = unsafe { combiners.as_ref().copied() };
+        with_state(this, |list, s| s.set_shading_rate(list, base_rate, combiners));
+    }
+    /// `RSSetShadingRateImage(image)`: an `R8_UINT` texture of 8x8 tiles, or null.
+    pub(super) extern "system" fn shading_rate_image(this: This, image: This) {
+        with_state(this, |list, s| s.set_shading_rate_image(list, image));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
         with_state(this, |_, s| s.set_quad_mask(mask));
@@ -2829,7 +2927,7 @@ extern "system" fn insert_timing_marker(_this: This, opcode: u8) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 55] = [
+const METHODS: [(usize, *const ()); 56] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2883,7 +2981,8 @@ const METHODS: [(usize, *const ()); 55] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, state::shading_rate as *const ()),      // 0x3e0 shading rate
+    (125, state::shading_rate_image as *const ()), // 0x3e8 shading rate image
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
@@ -3219,5 +3318,22 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+}
+
+#[cfg(test)]
+mod shading_rate_tests {
+    use super::*;
+
+    #[test]
+    fn shading_rate_slots_before_mesh_dispatch() {
+        let older = list_table(false);
+        assert_eq!(older[124], state::shading_rate as *const ());
+        assert_eq!(older[125], state::shading_rate_image as *const ());
+        assert_eq!(older[127], state::dispatch_mesh as *const ());
+        let newer = list_table(true);
+        assert_eq!(newer[126], state::shading_rate as *const ());
+        assert_eq!(newer[127], state::shading_rate_image as *const ());
+        assert_eq!(newer[129], state::dispatch_mesh as *const ());
     }
 }

@@ -653,15 +653,31 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+#[cfg(windows)]
+fn parse_dstorage_priority(raw: Option<&str>) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("below" | "low" | "-1") => THREAD_PRIORITY_BELOW_NORMAL,
+        Some("above" | "high" | "1") => THREAD_PRIORITY_ABOVE_NORMAL,
+        _ => THREAD_PRIORITY_NORMAL,
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    {
+        let priority = parse_dstorage_priority(std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref());
+        // SAFETY: pseudo-handle is valid for the current thread; default to normal priority so
+        // texture streaming decompression is not starved behind title threads on 4C/8T CPUs.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                priority,
+            );
+        }
     }
     let mut lanes = scheduler.lock();
     loop {
@@ -2170,5 +2186,22 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dstorage_worker_priority_defaults_normal_and_parses_overrides() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        assert_eq!(parse_dstorage_priority(None), THREAD_PRIORITY_NORMAL);
+        assert_eq!(parse_dstorage_priority(Some("normal")), THREAD_PRIORITY_NORMAL);
+        assert_eq!(parse_dstorage_priority(Some("0")), THREAD_PRIORITY_NORMAL);
+        assert_eq!(parse_dstorage_priority(Some("below")), THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(parse_dstorage_priority(Some(" LOW ")), THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(parse_dstorage_priority(Some("-1")), THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(parse_dstorage_priority(Some("above")), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(parse_dstorage_priority(Some("high")), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(parse_dstorage_priority(Some("1")), THREAD_PRIORITY_ABOVE_NORMAL);
     }
 }

@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +74,40 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// `LARP_ASYNC_COMPUTE=1`: run the title's compute queues on a true hardware
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (and compute command lists/allocators)
+/// instead of a second `DIRECT` queue, enabling concurrent ACE overlap with the
+/// 3D graphics queue. Disabled automatically when `LARP_ONE_QUEUE=1` or
+/// synchronous host submission (`!crate::host::late()`) is active.
+fn parse_async_compute(value: Option<&str>) -> bool {
+    value.is_some_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+fn async_compute_flag() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_async_compute(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref());
+        if on {
+            tracing::info!("host queues: true hardware async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
+        }
+        on
+    })
+}
+
+/// Whether the host `COMPUTE` queue and title compute command lists use
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+pub(crate) fn async_compute() -> bool {
+    !one() && crate::host::late() && async_compute_flag()
+}
+
+/// The D3D12 command list/queue type of host queue [`COMPUTE`].
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute() {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -457,7 +485,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_one_queue;
+    use super::{parse_async_compute, parse_one_queue};
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {
@@ -466,5 +494,16 @@ mod tests {
         assert!(!parse_one_queue(None));
         assert!(!parse_one_queue(Some("0 ")));
         assert!(!parse_one_queue(Some("true")));
+    }
+
+    #[test]
+    fn async_compute_flag_trims_environment_whitespace() {
+        assert!(parse_async_compute(Some("1")));
+        assert!(parse_async_compute(Some(" 1 \r\n")));
+        assert!(parse_async_compute(Some("true")));
+        assert!(parse_async_compute(Some("YES")));
+        assert!(!parse_async_compute(None));
+        assert!(!parse_async_compute(Some("0")));
+        assert!(!parse_async_compute(Some("false")));
     }
 }

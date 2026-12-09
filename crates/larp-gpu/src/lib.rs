@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+pub mod bench;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -128,6 +129,7 @@ mod texlevels;
 mod tdr;
 mod texture;
 mod titleviews;
+mod vrs;
 pub mod planes;
 mod stall;
 pub mod streamed;

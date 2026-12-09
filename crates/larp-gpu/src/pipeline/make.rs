@@ -64,11 +64,10 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// Packed `(drop_count << DROP_FRAME_BITS) | (last_drop_frame & DROP_FRAME_MASK)`
+    /// for [`budgeted_wait`]: tracks distinct frames dropped so per-frame retries or
+    /// parallel recording threads do not burn the whole limit in one frame.
+    drop_state: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -104,7 +103,7 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            drop_state: AtomicU64::new(0),
             base: None,
         }
     }
@@ -125,7 +124,7 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            drop_state: AtomicU64::new(0),
             base: Some(base.clone()),
         }
     }
@@ -193,6 +192,12 @@ impl Pending {
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
         let warming = self.needs_blob_only(keep_resident);
+        if prewarm_drawn_only() && warming && !self.lasting() && self.release_if_unasked(keep_resident) {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+            return;
+        }
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
@@ -570,6 +575,21 @@ fn keep_graphics_pipelines() -> bool {
     KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
 }
 
+/// Opt-in fast cold-prewarm mode (`LARP_PREWARM_DRAWN_ONLY=1`): during startup
+/// prewarm, skip compiling graphics pipelines that are neither compute/bake,
+/// quad-mask variants, nor listed in `drawn-pipelines.txt`. Leaves them
+/// unqueued so any live draw that later requests one still compiles and caches
+/// it on demand.
+fn prewarm_drawn_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PREWARM_DRAWN_ONLY").as_deref() == Ok("1");
+        if on {
+            tracing::info!("pipelines: prewarming drawn/compute/quad pipelines only (LARP_PREWARM_DRAWN_ONLY=1)");
+        }
+        on
+    })
+}
 struct SystemCommit {
     used: u64,
     limit: u64,
@@ -652,11 +672,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        let budget = pipeline_wait_budget();
+        let max_drops = if budget.is_some() {
+            pipeline_wait_max_drops()
+        } else {
+            DEFAULT_WAIT_MAX_DROPS
+        };
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
-            pipeline_wait_budget(),
+            holding_input(),
+            frame,
+            p.drop_state.load(Ordering::Relaxed),
+            budget,
+            max_drops,
             quad_variant_waits(),
         ) {
             BudgetedWait::SkipQuadVariant => {
@@ -668,10 +697,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
                 if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+                    record_drop_frame(p, frame, max_drops);
                 }
             }
             BudgetedWait::DefaultPath => {
@@ -687,6 +713,35 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+const DROP_FRAME_BITS: u32 = 44;
+const DROP_FRAME_MASK: u64 = (1 << DROP_FRAME_BITS) - 1;
+const MAX_DROP_LIMIT: u64 = (1 << (64 - DROP_FRAME_BITS)) - 1;
+const DEFAULT_WAIT_MAX_DROPS: u64 = 1;
+
+fn unpack_drop_state(raw: u64) -> (u64, u64) {
+    (raw >> DROP_FRAME_BITS, raw & DROP_FRAME_MASK)
+}
+
+fn pack_drop_state(count: u64, frame: u64) -> u64 {
+    (count.min(MAX_DROP_LIMIT) << DROP_FRAME_BITS) | (frame & DROP_FRAME_MASK)
+}
+
+fn record_drop_frame(p: &Pending, frame: u64, max_drops: u64) {
+    let frame = frame & DROP_FRAME_MASK;
+    let mut cur = p.drop_state.load(Ordering::Relaxed);
+    loop {
+        let (count, last_frame) = unpack_drop_state(cur);
+        if (count != 0 && frame <= last_frame) || count >= max_drops {
+            return;
+        }
+        let next = pack_drop_state(count + 1, frame);
+        match p.drop_state.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -705,8 +760,11 @@ enum BudgetedWait {
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_once: bool,
+    holding: bool,
+    frame: u64,
+    drop_state: u64,
     budget: Option<Duration>,
+    max_drops: u64,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
     if lasting {
@@ -715,9 +773,17 @@ fn budgeted_wait(
     if is_quad_variant && !quad_variant_waits {
         return BudgetedWait::SkipQuadVariant;
     }
+    let frame = frame & DROP_FRAME_MASK;
+    let (count, last_frame) = unpack_drop_state(drop_state);
     match budget {
-        Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(_) if is_quad_variant => BudgetedWait::SkipQuadVariant,
+        Some(d)
+            if !holding
+                && max_drops > 0
+                && (count < max_drops || (count > 0 && frame <= last_frame)) =>
+        {
+            BudgetedWait::Wait(d)
+        }
         _ => BudgetedWait::DefaultPath,
     }
 }
@@ -745,6 +811,13 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
+fn parse_wait_max_drops(raw: Option<&str>) -> u64 {
+    match raw.and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(n) => n.min(MAX_DROP_LIMIT),
+        None => DEFAULT_WAIT_MAX_DROPS,
+    }
+}
+
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
 /// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
 fn pipeline_wait_budget() -> Option<Duration> {
@@ -758,6 +831,31 @@ fn pipeline_wait_budget() -> Option<Duration> {
             );
         }
         budget
+    })
+}
+
+/// Opt-in distinct-frame drop limit (`LARP_PIPELINE_WAIT_MAX_DROPS=<n>`) for
+/// budgeted graphics pipeline waits. Defaults to `1` (`dropped_once`).
+fn pipeline_wait_max_drops() -> u64 {
+    static MAX_DROPS: OnceLock<u64> = OnceLock::new();
+    *MAX_DROPS.get_or_init(|| {
+        let raw = std::env::var("LARP_PIPELINE_WAIT_MAX_DROPS").ok();
+        let max_drops = parse_wait_max_drops(raw.as_deref());
+        if let Some(val) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if val.parse::<u64>().is_err() {
+                tracing::warn!(
+                    value = val,
+                    default = DEFAULT_WAIT_MAX_DROPS,
+                    "pipelines: ignoring invalid LARP_PIPELINE_WAIT_MAX_DROPS"
+                );
+            } else {
+                tracing::info!(
+                    max_drops,
+                    "pipelines: graphics pipeline wait drop limit (LARP_PIPELINE_WAIT_MAX_DROPS)"
+                );
+            }
+        }
+        max_drops
     })
 }
 
@@ -1779,8 +1877,10 @@ fn run_with_frame_budget(
 ) {
     let left = {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
+        if spent.0 == u64::MAX || frame > spent.0 {
             *spent = (frame, Duration::ZERO);
+        } else if frame < spent.0 {
+            return;
         }
         let left = budget.saturating_sub(spent.1);
         spent.1 += left;
@@ -2897,28 +2997,101 @@ mod tests {
     }
 
     #[test]
-    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
+    fn parse_wait_max_drops_handles_opt_in_and_clamps_values() {
+        assert_eq!(parse_wait_max_drops(None), DEFAULT_WAIT_MAX_DROPS);
+        assert_eq!(parse_wait_max_drops(Some("")), DEFAULT_WAIT_MAX_DROPS);
+        assert_eq!(parse_wait_max_drops(Some("-3")), DEFAULT_WAIT_MAX_DROPS);
+        assert_eq!(parse_wait_max_drops(Some("abc")), DEFAULT_WAIT_MAX_DROPS);
+        assert_eq!(parse_wait_max_drops(Some("0")), 0);
+        assert_eq!(parse_wait_max_drops(Some(" 0 ")), 0);
+        assert_eq!(parse_wait_max_drops(Some("60")), 60);
+        assert_eq!(parse_wait_max_drops(Some(" 60 ")), 60);
+        assert_eq!(parse_wait_max_drops(Some("18446744073709551615")), MAX_DROP_LIMIT);
+    }
+
+    #[test]
+    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_respect_drop_limits() {
         let b = Some(Duration::from_millis(8));
         // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
-                for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
+                for holding in [false, true] {
+                    for raw_state in [0, pack_drop_state(1, 5), pack_drop_state(60, 5)] {
+                        assert_eq!(
+                            budgeted_wait(lasting, is_quad, holding, 6, raw_state, None, 60, true),
+                            BudgetedWait::DefaultPath
+                        );
+                    }
                 }
             }
         }
-        // Lasting pipelines keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
+        // Lasting pipelines always keep the default wait path.
+        assert_eq!(budgeted_wait(true, false, false, 0, 0, b, 60, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, true, false, 0, 0, b, 60, true), BudgetedWait::DefaultPath);
         // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
+        assert_eq!(budgeted_wait(false, true, false, 0, 0, b, 60, true), BudgetedWait::SkipQuadVariant);
         assert_eq!(
-            budgeted_wait(false, false, false, b, true),
+            budgeted_wait(false, true, true, 10, pack_drop_state(60, 10), b, 60, true),
+            BudgetedWait::SkipQuadVariant
+        );
+        // Menu hold keeps normal pipelines on DefaultPath and does not burn drop budget.
+        assert_eq!(budgeted_wait(false, false, true, 0, 0, b, 60, true), BudgetedWait::DefaultPath);
+        // Zero drop limit disables budgeted skipping immediately.
+        assert_eq!(budgeted_wait(false, false, false, 0, 0, b, 0, true), BudgetedWait::DefaultPath);
+        // Normal non-lasting pipelines spend budget up to max_drops distinct frames.
+        assert_eq!(
+            budgeted_wait(false, false, false, 0, 0, b, 1, true),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+        // Same frame stays budgeted even after reaching max_drops, then next frame falls back.
+        assert_eq!(
+            budgeted_wait(false, false, false, 0, pack_drop_state(1, 0), b, 1, true),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(
+            budgeted_wait(false, false, false, 1, pack_drop_state(1, 0), b, 1, true),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(
+            budgeted_wait(false, false, false, 59, pack_drop_state(59, 58), b, 60, true),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(
+            budgeted_wait(false, false, false, 59, pack_drop_state(60, 59), b, 60, true),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(
+            budgeted_wait(false, false, false, 60, pack_drop_state(60, 59), b, 60, true),
+            BudgetedWait::DefaultPath
+        );
+    }
+
+    #[test]
+    fn record_drop_frame_counts_distinct_monotonic_frames_including_frame_zero() {
+        let p = Pending::new(Vec::new(), None);
+        // Frame 0 counts once even when called repeatedly in frame 0.
+        record_drop_frame(&p, 0, 3);
+        record_drop_frame(&p, 0, 3);
+        assert_eq!(unpack_drop_state(p.drop_state.load(Ordering::Relaxed)), (1, 0));
+        // Frame 2 counts once; stale out-of-order frame 1 must not move backwards or increment.
+        record_drop_frame(&p, 2, 3);
+        record_drop_frame(&p, 1, 3);
+        assert_eq!(unpack_drop_state(p.drop_state.load(Ordering::Relaxed)), (2, 2));
+        // Frame 3 hits limit=3; frame 4 stays capped at 3.
+        record_drop_frame(&p, 3, 3);
+        record_drop_frame(&p, 4, 3);
+        assert_eq!(unpack_drop_state(p.drop_state.load(Ordering::Relaxed)), (3, 3));
+    }
+
+    #[test]
+    fn run_with_frame_budget_ignores_stale_frames() {
+        let spent = Mutex::new((u64::MAX, Duration::ZERO));
+        let mut seen = Vec::new();
+        run_with_frame_budget(&spent, Duration::from_millis(8), 0, |d| seen.push((0, d)));
+        run_with_frame_budget(&spent, Duration::from_millis(8), 2, |d| seen.push((2, d)));
+        // Stale frame 1 arrives after frame 2 and must not reset or take budget.
+        run_with_frame_budget(&spent, Duration::from_millis(8), 1, |d| seen.push((1, d)));
+        assert_eq!(seen, vec![(0, Duration::from_millis(8)), (2, Duration::from_millis(8))]);
     }
 
     #[test]
@@ -2934,17 +3107,17 @@ mod tests {
     fn quad_mask_variants_are_not_waited_for_by_default() {
         let b = Some(Duration::from_millis(8));
         for budget in [None, b] {
-            for dropped_once in [false, true] {
-                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
+            for raw_state in [0, pack_drop_state(1, 0)] {
+                assert_eq!(budgeted_wait(false, true, false, 1, raw_state, budget, 1, false), BudgetedWait::SkipQuadVariant);
                 // A lasting variant (a bake target) keeps the default wait.
-                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
+                assert_eq!(budgeted_wait(true, true, false, 1, raw_state, budget, 1, false), BudgetedWait::DefaultPath);
             }
         }
         // Other pipelines are unchanged by it.
-        assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, false, false, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, false, 0, 0, None, 1, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, false, 0, 0, None, 1, false), BudgetedWait::DefaultPath);
         assert_eq!(
-            budgeted_wait(false, false, false, b, false),
+            budgeted_wait(false, false, false, 0, 0, b, 1, false),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
     }

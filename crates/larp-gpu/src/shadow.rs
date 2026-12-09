@@ -2081,16 +2081,55 @@ impl Shadow {
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
     /// card's memory of the heap's title buffer's size on 64 KiB, made
-    /// zeroed, that no CPU maps, placed over a host heap of its own
+    /// zeroed, that no CPU maps but the direct feed (below), placed over a host heap of its own
     /// ([`Shadow::on_element`] places more in it). Shaped as [`Shadow::owned_copy`]'s, so that
     /// everything that binds, views or keeps a copy works on it unchanged:
     /// nothing refreshes it, guards it, compares it or copies it back
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
-    fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
+    ///
+    /// With the direct feed (`crate::heapfeed::direct_wanted`) the host heap
+    /// is a GPU upload heap and the copy's buffer is mapped once: the
+    /// mapping comes back beside the copy, for the feed alone (written,
+    /// never read). The copy's own CPU pointer stays null as without it.
+    fn fed_copy(start: u64, len: u64) -> Option<(Shadow, Option<crate::heapfeed::Mapped>)> {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE};
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        let pool = crate::hostmem::Pool::FedHeap;
+        let direct = if crate::heapfeed::direct_wanted(host.card_mapped_kind()) {
+            host.uav_buffer_in_heap_of(pool, size, LEAD, D3D12_HEAP_TYPE_GPU_UPLOAD).and_then(|(buffer, heap)| {
+                let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+                // SAFETY: a live buffer of a CPU-mappable heap; an empty
+                // read range: the CPU reads none of it.
+                let mapped = unsafe { buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut at)) };
+                let made = mapped.is_ok().then(|| {
+                    // The mapping is undone by whoever holds it last
+                    // (`crate::heapfeed::Mapped`), before the buffer goes.
+                    let owner = buffer.clone();
+                    // SAFETY: the buffer mapped above, unmapped once.
+                    let unmap: Box<dyn FnOnce() + Send> = Box::new(move || unsafe { owner.Unmap(0, None) });
+                    crate::heapfeed::Mapped::new(at.cast(), size as usize, unmap)
+                });
+                match made.flatten() {
+                    Some(m) => Some((buffer, heap, m)),
+                    None => {
+                        tracing::warn!("the fed graphics heap: its GPU upload buffer could not be mapped; fed through copies");
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        let (buffer, heap, mapped) = match direct {
+            Some((buffer, heap, m)) => (buffer, heap, Some(m)),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(pool, size, LEAD)?;
+                (buffer, heap, None)
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2099,7 +2138,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.fed = true;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
-        Some(shadow)
+        Some((shadow, mapped))
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -3813,6 +3852,31 @@ struct Sends {
     staging: crate::staging::Staging,
 }
 
+#[repr(align(64))]
+struct OwnedShadowLock(Mutex<()>);
+
+/// Shared-read gate held across `read_title` copies into upload pieces, taken
+/// exclusively by [`owned_sends`] so submissions drain every in-flight copy
+/// without holding [`OWNED_SENDS`] during memcpy.
+///
+/// Lock order: `BUFFERS -> OWNED_COPY_GATE -> OWNED_SHADOW_LOCKS -> OWNED_SENDS`.
+static OWNED_COPY_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+const OWNED_SHADOW_STRIPES: usize = 64;
+static OWNED_SHADOW_LOCKS: [OwnedShadowLock; OWNED_SHADOW_STRIPES] =
+    [const { OwnedShadowLock(Mutex::new(())) }; OWNED_SHADOW_STRIPES];
+
+#[inline]
+fn owned_shadow_lock(start: u64) -> &'static Mutex<()> {
+    let stripe = (((start >> 6) ^ (start >> 12)) as usize) & (OWNED_SHADOW_STRIPES - 1);
+    &OWNED_SHADOW_LOCKS[stripe].0
+}
+
+struct OwnedUploadLease {
+    _shadow: std::sync::MutexGuard<'static, ()>,
+    _gate: std::sync::RwLockReadGuard<'static, ()>,
+}
+
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
@@ -3867,35 +3931,47 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 /// another thread (a cut and a read of title memory), at a copy's first use
 /// only; this copy's own bytes are read with the table let go.
 fn first_sends(
+    start: u64,
     len: u64,
     made: &mut Option<crate::staging::Made>,
-) -> Result<(std::sync::MutexGuard<'static, Sends>, crate::staging::Piece), crate::staging::Want> {
-    let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    let piece = sends.staging.cut_from(len, made)?;
-    OWNED_WAITING.store(true, Ordering::Release);
-    Ok((sends, piece))
+) -> Result<(OwnedUploadLease, crate::staging::Piece), crate::staging::Want> {
+    let gate = OWNED_COPY_GATE.read().unwrap_or_else(|e| e.into_inner());
+    let shadow = owned_shadow_lock(start).lock().unwrap_or_else(|e| e.into_inner());
+    let piece = {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let piece = sends.staging.cut_from(len, made)?;
+        OWNED_WAITING.store(true, Ordering::Release);
+        piece
+    };
+    Ok((OwnedUploadLease { _shadow: shadow, _gate: gate }, piece))
 }
 
 /// The bytes of title memory under the copy `shadow` (a taken buffer's, a
 /// buffer object's), now, into upload memory that goes to the copy on the
 /// card ahead of the next submission's lists ([`owned_sends`];
-/// `Host::small_send`). The piece is cut, the bytes read and the upload
-/// queued in one section of [`OWNED_SENDS`]: a later upload holds later
-/// bytes, whichever threads make them. Upload memory is made with the lock
-/// let go (`crate::staging`): the submitting thread waits for this lock.
+/// `Host::small_send`). Different shadows copy in parallel while per-shadow
+/// stripes keep uploads of the same shadow in chronological order and
+/// [`OWNED_COPY_GATE`] drains in-flight copies at submission.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     let mut made: Option<crate::staging::Made> = None;
     loop {
-        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        match sends.staging.cut_from(shadow.len, &mut made) {
+        let gate = OWNED_COPY_GATE.read().unwrap_or_else(|e| e.into_inner());
+        let shadow_guard = owned_shadow_lock(shadow.start).lock().unwrap_or_else(|e| e.into_inner());
+        let cut = {
+            let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            sends.staging.cut_from(shadow.len, &mut made)
+        };
+        match cut {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
+                let lease = OwnedUploadLease { _shadow: shadow_guard, _gate: gate };
+                owned_upload_held(lease, piece, shadow, why);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
             }
             Err(want) => {
-                drop(sends);
+                drop(shadow_guard);
+                drop(gate);
                 drop(made.take());
                 match want.make() {
                     Some(m) => made = Some(m),
@@ -3927,7 +4003,7 @@ fn no_upload(shadow: &Shadow) {
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
 fn owned_upload_held(
-    mut sends: std::sync::MutexGuard<'static, Sends>,
+    lease: OwnedUploadLease,
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
     why: Upload,
@@ -3982,8 +4058,12 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
-    OWNED_WAITING.store(true, Ordering::Release);
+    {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+        OWNED_WAITING.store(true, Ordering::Release);
+    }
+    drop(lease);
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -3998,6 +4078,7 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// arenas they were cut from are used again once that submission has
 /// finished.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
+    let _gate = OWNED_COPY_GATE.write().unwrap_or_else(|e| e.into_inner());
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
     let sends = std::mem::take(&mut s.sends);
@@ -4578,7 +4659,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
             let sends = if first && !no_memory {
-                match first_sends(copy.len, &mut upload) {
+                match first_sends(copy.start, copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.
@@ -4610,7 +4691,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                Some((lease, piece)) => owned_upload_held(lease, piece, &copy, Upload::First),
                 None if first => no_upload(&copy),
                 None => {}
             }
@@ -4659,9 +4740,12 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
         crate::heapfeed::beside(start, len);
         return None;
     }
-    let fed = Shadow::fed_copy(from, to - from).map(Arc::new);
+    let (fed, mapped) = match Shadow::fed_copy(from, to - from) {
+        Some((fed, mapped)) => (Some(Arc::new(fed)), mapped),
+        None => (None, None),
+    };
     if let Some(fed) = &fed
-        && crate::heapfeed::fill(fed)
+        && crate::heapfeed::fill(fed, mapped)
     {
         return Some(fed.clone());
     }

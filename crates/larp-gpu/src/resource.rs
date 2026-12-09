@@ -415,7 +415,7 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let twin = host_side(this, true)?.twin;
     #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -433,7 +433,7 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let twin = host_side(this, true)?.twin;
     let twin = twin?;
     #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
@@ -443,6 +443,26 @@ pub(crate) fn twin_plane_resource<'a>(
     twin.plane
         .as_ref()
         .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+}
+
+#[derive(Clone, Copy)]
+struct TwinFormat {
+    colour: u32,
+    stencil: bool,
+}
+
+fn twin_format(desc: &ResourceDesc) -> Option<TwinFormat> {
+    const DEPTH_AND_UNORDERED: u32 = 6;
+    if desc.dimension == BUFFER || desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED || desc.sample_count > 1 {
+        return None;
+    }
+    match family(pc_format(desc.format)) {
+        // R32 and R16 typeless: the families of the single-plane depth formats.
+        colour @ (39 | 53) => Some(TwinFormat { colour, stencil: false }),
+        // R32G8X24 and R24G8 typeless: R8-typeless stencil twin.
+        19 | 44 => Some(TwinFormat { colour: 60, stencil: true }),
+        _ => None,
+    }
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -456,33 +476,19 @@ pub(crate) fn twin_plane_resource<'a>(
 fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    format: TwinFormat,
 ) -> Option<std::sync::Arc<Twin>> {
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
-    const DEPTH_AND_UNORDERED: u32 = 6;
     const UNORDERED: u32 = 4;
     const UNORDERED_ACCESS: u32 = 0x8;
-    // R32 and R16 typeless: the families of the depth formats of one plane.
-    const ONE_PLANE: [u32; 2] = [39, 53];
-    if desc.dimension == BUFFER || desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED {
-        return None;
-    }
-    // R32G8X24 and R24G8 typeless: depth with a stencil plane, whose twin
-    // is R8 typeless.
-    const WITH_STENCIL: [u32; 2] = [19, 44];
-    const R8_TYPELESS: u32 = 60;
-    let typeless = family(pc_format(desc.format));
-    let stencil = WITH_STENCIL.contains(&typeless);
-    if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
-        TWINS[1].fetch_add(1, Relaxed);
-        return None;
-    }
+    let stencil = format.stencil;
     let host = crate::host::host()?;
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
     d.flags = UNORDERED;
-    d.format = if stencil { R8_TYPELESS } else { typeless };
+    d.format = format.colour;
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -1316,9 +1322,21 @@ struct Layouts {
     each: Vec<u32>,
 }
 
-/// What a title texture has on the host: its host copy and, for a depth
-/// texture shaders also write, the colour twin.
-pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
+/// A title texture's host copy and its backing for unordered access.
+#[derive(Clone)]
+pub(crate) struct Made {
+    pub(crate) copy: std::sync::Arc<HostTexture>,
+    pub(crate) twin: Option<std::sync::Arc<Twin>>,
+    pending_twin: Option<TwinFormat>,
+}
+
+impl Made {
+    /// Even before allocation, keep the global barrier used to order any
+    /// access to the twin. Its backing may be requested by another list.
+    pub(crate) fn has_twin(&self) -> bool {
+        self.twin.is_some() || self.pending_twin.is_some()
+    }
+}
 
 /// A title texture's host side. The host copy is made when something first
 /// uses the texture, not when the title creates it: the title
@@ -1591,7 +1609,7 @@ pub(crate) fn cast_at(
     // table's lock is let go: the title releases a texture only after the
     // lists that name it ran, and rewrites the views placed at it.
     match hosted(written, true) {
-        Some((copy, _)) if copy.casts().contains(&format) => Some(Ok((written, copy))),
+        Some(made) if made.copy.casts().contains(&format) => Some(Ok((written, made.copy))),
         _ => Some(Err(Left::NotCastable)),
     }
 }
@@ -1672,6 +1690,10 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 fn hosted(this: This, make: bool) -> Option<Made> {
+    hosted_with_twin(this, make, false)
+}
+
+fn hosted_with_twin(this: This, make: bool, need_twin: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
@@ -1713,15 +1735,18 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
             )
         });
-        let twin = twin_texture(&r.desc, &texture);
+        let pending_twin = twin_format(&r.desc);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
         if r.desc.flags & 6 == 6 {
+            if pending_twin.is_none() {
+                TWINS[1].fetch_add(1, Relaxed);
+            }
             tracing::debug!(
                 resource = ?this,
                 desc = ?r.desc,
-                twin = twin.is_some(),
+                eligible_for_twin = pending_twin.is_some(),
                 "depth textures: one with unordered access made"
             );
         }
@@ -1744,12 +1769,18 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
             crate::texevents::object_made(this, &host);
         }
-        *made = Some((host, twin));
+        *made = Some(Made { copy: host, twin: None, pending_twin });
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
     }
-    made.clone()
+    let made = made.as_mut()?;
+    // Addressed by the same lock as the host copy. A descriptor or a
+    // barrier must see the result of the single allocation attempt.
+    if need_twin && let Some(format) = made.pending_twin.take() {
+        made.twin = twin_texture(&r.desc, &made.copy.texture, format);
+    }
+    Some(made.clone())
 }
 
 /// A statement of the title's said the memory of texture `resource` written
@@ -1776,7 +1807,7 @@ pub(crate) fn host_made<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, false)?;
+    let host = hosted(this, false)?.copy;
     // SAFETY: as in `host_resource`.
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
@@ -1874,10 +1905,10 @@ pub(crate) fn census() -> Census {
                 _ => 3,
             };
             let title = footprint(&r.desc).map_or(0, |f| f.size) as usize;
-            c.pool_all.push((start, start + title, made.as_ref().map_or(0, |(host, _)| host.bytes), kind));
+            c.pool_all.push((start, start + title, made.as_ref().map_or(0, |made| made.copy.bytes), kind));
         }
         match made.as_ref() {
-            Some((host, twin)) => {
+            Some(Made { copy: host, twin, .. }) => {
                 let kind = if host.filled { 4 } else { 0 };
                 count[kind] += 1;
                 count[kind + 1] += host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
@@ -1974,7 +2005,8 @@ pub(crate) fn census() -> Census {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)));
+            .and_then(|made| made.twin.as_ref())
+            .map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes));
         c.largest.push((
             bytes,
             format!(
@@ -2221,7 +2253,7 @@ pub(crate) fn host_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, true)?;
+    let host = hosted(this, true)?.copy;
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that).
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
@@ -2232,17 +2264,17 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true).map(|made| made.0)
+    hosted(this, true).map(|made| made.copy)
 }
 
-/// A title texture's host copy and twin, made now if this is its first use,
-/// in one ask ([`hosted`]): what a use passes down to the steps that need
-/// either. Asking is a use.
-pub(crate) fn host_side(this: This) -> Option<Made> {
+/// A title texture's host side. Set `need_twin` for a use that may
+/// address the unordered-access backing, before a descriptor is published
+/// or a depth/twin copy is recorded.
+pub(crate) fn host_side(this: This, need_twin: bool) -> Option<Made> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true)
+    hosted_with_twin(this, true, need_twin)
 }
 
 /// Whether the host wrote texture `this` by a copy or resolve
@@ -2264,7 +2296,7 @@ pub(crate) fn host_copy_fed(this: This) -> Option<bool> {
     if this.is_null() {
         return None;
     }
-    resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.fed())
+    resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|made| made.copy.fed())
 }
 
 /// A title texture's host copy if it is made, without making it.
@@ -2272,7 +2304,7 @@ pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> 
     if this.is_null() {
         return None;
     }
-    hosted(this, false).map(|made| made.0)
+    hosted(this, false).map(|made| made.copy)
 }
 
 /// Whether `this` is one of our resources (a pointer the title hands back).
@@ -2658,7 +2690,7 @@ impl Drop for Resource {
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()
-            .is_some_and(|(h, _)| std::sync::Arc::strong_count(h) > 1)
+            .is_some_and(|made| std::sync::Arc::strong_count(&made.copy) > 1)
         {
             // Before lists held their textures, this freed a texture that
             // lists not yet run still named (a GPU page fault). (A staged
@@ -2677,8 +2709,8 @@ impl Drop for Resource {
         }
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
-        if let Some((host, twin)) = made {
-            crate::host::retire(host);
+        if let Some(Made { copy, twin, .. }) = made {
+            crate::host::retire(copy);
             if let Some(twin) = twin {
                 crate::host::retire(twin);
             }
@@ -2986,7 +3018,7 @@ fn at_handle(
     };
     let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
     let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
-    *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
+    *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(Made { copy: host, twin: None, pending_twin: None });
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
@@ -3019,7 +3051,7 @@ pub(crate) struct AtAddress {
 pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     let at = |this: This, placed: bool| {
         let r = resource(this);
-        let host = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.clone());
+        let host = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|made| made.copy.clone());
         AtAddress { resource: this, placed, desc: r.desc, host }
     };
     // Kept for the run ([`PLACED_TEXTURES`]).
@@ -3067,7 +3099,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         let r = resource(this);
         let d = &r.desc;
         // (Not asked through `hosted`: looking is no use.)
-        let fed = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.fed());
+        let fed = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|made| made.copy.fed());
         let host = match fed {
             None => "none",
             Some(true) => "fed",
@@ -3657,6 +3689,184 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod depth_twin_tests {
+    use super::*;
+
+    fn depth_desc(format: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3, // TEXTURE2D
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 6,
+        }
+    }
+
+    #[test]
+    fn depth_twin_formats_match_the_original_allocation_rules() {
+        for (depth, colour, stencil) in [(40, 39, false), (55, 53, false), (20, 60, true), (45, 60, true), (118, 60, true)] {
+            let format = twin_format(&depth_desc(depth)).expect("depth format allowed as UAV");
+            assert_eq!((format.colour, format.stencil), (colour, stencil));
+        }
+        let depth = depth_desc(40);
+        assert!(twin_format(&ResourceDesc { sample_count: 4, ..depth }).is_none());
+        assert!(twin_format(&ResourceDesc { flags: 2, ..depth }).is_none());
+        assert!(twin_format(&ResourceDesc { dimension: BUFFER, ..depth }).is_none());
+        assert!(twin_format(&depth_desc(28)).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 hardware with enhanced barriers and ray queries"]
+    fn depth_twin_exists_before_the_first_uav_descriptor_or_copy() {
+        use crate::descriptor::{View, host::HostHeap};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_CLEAR_FLAG_DEPTH, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DSV_DIMENSION_TEXTURE2D,
+            D3D12_FENCE_FLAG_NONE, D3D12_RANGE, ID3D12Fence, ID3D12InfoQueue,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT;
+        use windows::core::Interface;
+
+        fn depth(desc: ResourceDesc) -> Box<Resource> {
+            let clear = [desc.format, DEPTH.to_bits(), 0, 0, 0];
+            new_resource(
+                desc,
+                HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 },
+                0,
+                Backing::Address(std::ptr::null_mut()),
+                4, // DEPTH_STENCIL_WRITE
+                std::ptr::from_ref(&clear).cast(),
+                &[],
+            )
+        }
+
+        larp_core::logging::init();
+        let host = crate::host::host().expect("host device");
+        let heap = HostHeap::new(false, 2).expect("view heap");
+        let messages = host.device.cast::<ID3D12InfoQueue>().ok();
+        if let Some(queue) = &messages {
+            // Ignore setup messages, including probing the maximum heap size.
+            // SAFETY: the queue belongs to this test's device.
+            unsafe { queue.ClearStoredMessages() };
+        }
+        let depth_stencil = depth(depth_desc(45));
+        let this = std::ptr::from_ref(&*depth_stencil).cast();
+        let ordinary = host_side(this, false).expect("host depth/stencil texture");
+        assert!(ordinary.has_twin());
+        assert!(ordinary.twin.is_none());
+
+        let stencil = View::Unordered(this as usize, 0, Some([47, 4, 0, 1, 0, 0, 0, 0, 0, 0]));
+        let depth_plane = View::Unordered(this as usize, 0, Some([46, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let stencil_view = heap.make_held(0, &stencil).expect("stencil UAV before any barrier");
+        let plane_view = heap.make_held(1, &depth_plane).expect("depth UAV before any barrier");
+        let made = host_side(this, false).unwrap().twin.expect("backing published");
+        assert_eq!(stencil_view.as_raw(), made.colour.texture.as_raw());
+        assert_eq!(plane_view.as_raw(), made.plane.as_ref().unwrap().texture.as_raw());
+        assert!(made.through.is_some());
+
+        let one_plane = depth(depth_desc(40));
+        let this = std::ptr::from_ref(&*one_plane).cast();
+        let ordinary = host_side(this, false).expect("single-plane depth texture");
+        assert!(ordinary.twin.is_none());
+
+        let list = host.new_list().expect("command list");
+        const DEPTH_WRITE: u32 = 0x10;
+        const UNORDERED: u32 = 0x8;
+        const COPY_SOURCE: u32 = 0x800;
+        const DEPTH: f32 = 0.375;
+        let depth_texture = &ordinary.copy.texture;
+        let dsv = host.dsv(
+            depth_texture,
+            Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                Format: DXGI_FORMAT_D32_FLOAT,
+                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            }),
+        );
+        // SAFETY: a live DSV in the initial depth-write state.
+        unsafe { list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, DEPTH, 0, None) };
+        crate::barriers::title_transitions(&list, &[crate::barriers::Transition {
+            resource: this as usize,
+            subresource: u32::MAX,
+            before: DEPTH_WRITE,
+            after: UNORDERED,
+        }]);
+        let made = host_side(this, false).unwrap().twin.expect("backing published at first transition");
+        assert!(made.through.is_none());
+        assert_eq!(twin_resource(this).unwrap().as_raw(), made.colour.texture.as_raw());
+        crate::barriers::title_transitions(&list, &[
+            crate::barriers::Transition {
+                resource: this as usize,
+                subresource: u32::MAX,
+                before: UNORDERED,
+                after: DEPTH_WRITE,
+            },
+            crate::barriers::Transition {
+                resource: this as usize,
+                subresource: u32::MAX,
+                before: DEPTH_WRITE,
+                after: COPY_SOURCE,
+            },
+        ]);
+        let (readback, footprint) = crate::capture::read_back(&host.device, &list.list, depth_texture)
+            .expect("readback of depth contents after the round trip");
+        list.close();
+        // SAFETY: this test owns the list and waits for it before its
+        // resources go out of scope. A null event blocks on the fence.
+        unsafe {
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            host.run_own(&list.list, &fence, 1).expect("submit twin copies");
+            fence.SetEventOnCompletion(1, HANDLE::default()).expect("wait for copies");
+            host.device.GetDeviceRemovedReason().expect("device remains valid");
+            let mut ptr = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut ptr)).expect("map completed readback");
+            let row_pitch = footprint.Footprint.RowPitch as usize;
+            for row in 0..footprint.Footprint.Height as usize {
+                let row = ptr.cast::<u8>().add(footprint.Offset as usize + row * row_pitch);
+                let pixels = std::slice::from_raw_parts(row.cast::<u32>(), footprint.Footprint.Width as usize);
+                assert!(pixels.iter().all(|&bits| bits == DEPTH.to_bits()));
+            }
+            readback.Unmap(0, Some(&D3D12_RANGE::default()));
+        }
+
+        let error = host.log_messages();
+        assert!(error.is_none(), "D3D12 validation error: {error:?}");
+
+        // Force the same allocations the old path made for unused
+        // resources, and measure their actual D3D12 allocation sizes.
+        let unused: Vec<_> = (0..4)
+            .map(|_| depth(ResourceDesc { width: 3840, height: 2160, ..depth_desc(45) }))
+            .collect();
+        for texture in &unused {
+            let this = std::ptr::from_ref(&**texture).cast();
+            assert!(host_side(this, false).unwrap().twin.is_none());
+        }
+        let local_before = host.video_memory().map(|v| v[1]);
+        let mut bytes = 0;
+        let started = std::time::Instant::now();
+        for texture in &unused {
+            let this = std::ptr::from_ref(&**texture).cast();
+            let twin = host_side(this, true).unwrap().twin.expect("forced eager backing");
+            // SAFETY: a plain query on a live buffer.
+            let through = unsafe { twin.through.as_ref().unwrap().GetDesc() };
+            bytes += twin.colour.bytes + twin.plane.as_ref().unwrap().bytes + host_bytes(through);
+        }
+        let elapsed = started.elapsed();
+        let local_after = host.video_memory().map(|v| v[1]);
+        assert!(bytes >= 4 * 3840 * 2160 * 6);
+        eprintln!(
+            "four unused 4K D24S8 twins: deferred 0 bytes, forced eager {bytes} bytes in {elapsed:?}; local DXGI usage {local_before:?} -> {local_after:?}"
+        );
+    }
+}
 
 #[cfg(test)]
 mod texture_at_cache_tests {

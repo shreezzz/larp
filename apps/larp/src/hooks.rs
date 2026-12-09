@@ -1335,14 +1335,26 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 /// the lock one thread holds while a block's table is rewritten; first
 /// binds that took the lock, and those of them that found another thread
 /// holding it.
+#[repr(align(64))]
+struct GlobalTableLock(std::sync::Mutex<()>);
+
+const GLOBAL_TABLE_STRIPES: usize = 64;
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GLOBAL_TABLE_LOCKS: [GlobalTableLock; GLOBAL_TABLE_STRIPES] =
+    [const { GlobalTableLock(std::sync::Mutex::new(())) }; GLOBAL_TABLE_STRIPES];
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Bitmask of `GLOBAL_TABLE_LOCKS` stripes held by this thread (a block's
+    /// setter may bind another block).
+    static GLOBAL_TABLE_HELD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn global_table_written(index: usize) -> bool {
+    index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+        // SAFETY: the title's array of a byte per block, in its image.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
@@ -1366,15 +1378,22 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    if global_table_written(index) {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    let stripe = index & (GLOBAL_TABLE_STRIPES - 1);
+    let bit = 1u64 << stripe;
+    let prev_held = GLOBAL_TABLE_HELD.get();
+    if prev_held & bit != 0 {
+        return original(context, block);
+    }
+    let lock = &GLOBAL_TABLE_LOCKS[stripe].0;
+    // Keep nested locks in ascending stripe order to avoid AB-BA deadlock;
+    // if a higher stripe is already held on this thread, use a bounded spin.
+    let higher_held = prev_held > bit;
+    let held = match lock.try_lock() {
+        Ok(held) => Some(held),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
         Err(std::sync::TryLockError::WouldBlock) => {
             let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
             if waited.is_power_of_two() {
@@ -1384,13 +1403,41 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            if higher_held {
+                let mut got = None;
+                for _ in 0..64 {
+                    if global_table_written(index) {
+                        return original(context, block);
+                    }
+                    match lock.try_lock() {
+                        Ok(h) => {
+                            got = Some(h);
+                            break;
+                        }
+                        Err(std::sync::TryLockError::Poisoned(e)) => {
+                            got = Some(e.into_inner());
+                            break;
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+                    }
+                }
+                got
+            } else {
+                Some(lock.lock().unwrap_or_else(|e| e.into_inner()))
+            }
         }
     };
+    let Some(held) = held else {
+        return original(context, block);
+    };
+    if global_table_written(index) {
+        drop(held);
+        return original(context, block);
+    }
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    GLOBAL_TABLE_INSIDE.set(true);
+    GLOBAL_TABLE_HELD.set(prev_held | bit);
     let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
+    GLOBAL_TABLE_HELD.set(prev_held);
     drop(held);
     result
 }

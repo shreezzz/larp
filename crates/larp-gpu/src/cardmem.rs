@@ -115,22 +115,42 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// it, at least [`MARGIN_LEAST`] (or [`MARGIN_SMALL_CARD`] on cards
+    /// under [`SHARE_UNDER`] to stay below the WDDM eviction cliff), plus
+    /// a reserve while DLSS frame generation is active.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        let min_margin = if self.budget < SHARE_UNDER { MARGIN_SMALL_CARD } else { MARGIN_LEAST };
+        let base = (self.budget / 16).max(min_margin);
+        let fg = if self.budget < SHARE_UNDER && crate::dlssfg::asked_count() > 0 {
+            MARGIN_DLSS_FG
+        } else {
+            0
+        };
+        self.budget.saturating_sub(base + fg)
     }
 
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between [`RESERVE_LEAST`] (or 128 MB on < 10 GB cards)
+    /// and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        if self.budget < SHARE_UNDER {
+            (self.budget / 32).clamp(128 << 20, RESERVE_LEAST)
+        } else {
+            (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        }
     }
 }
 
 /// The least margin between the budget and the target.
 const MARGIN_LEAST: u64 = 256 << 20;
+/// Larger margin on <= 8 GB cards so `mips::Store::trim` sheds cold textures
+/// gently before Windows WDDM triggers 250-500 ms PCIe eviction stalls (~6.5 GB).
+const MARGIN_SMALL_CARD: u64 = 768 << 20;
+/// Extra headroom kept under the target on cards below [`SHARE_UNDER`] when
+/// DLSS frame generation is active, so Streamline does not hit error 39.
+const MARGIN_DLSS_FG: u64 = 1024 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -239,19 +259,32 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
+/// Whether the card's budget is below [`SHARE_UNDER`] (e.g. an 8 GB GPU).
+pub(crate) fn is_small_card() -> bool {
+    figures().is_some_and(|f| f.budget < SHARE_UNDER)
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
-/// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
+/// memory instead of the PC's (`crate::shadow`, `Pool::Bind`): with it the
+/// use stays under the budget share for placeable buffers (80% on >= 10 GB
+/// cards, 55% on smaller cards, or 45% while DLSS frame generation is
+/// active so textures and 4K/FG targets keep room).
 /// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+/// counted atomically with the use.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    let pct = if f.budget < SHARE_UNDER {
+        if crate::dlssfg::asked_count() > 0 { 45 } else { 55 }
+    } else {
+        80
+    };
+    let limit = f.budget / 100 * pct;
+    PLACED_SINCE
+        .fetch_update(Relaxed, Relaxed, |placed| {
+            let next = placed.saturating_add(bytes);
+            (f.used.saturating_add(next) <= limit).then_some(next)
+        })
+        .is_ok()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -333,7 +366,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block_bytes()),
             mb(all.saturating_sub(pooled))
         )
     });

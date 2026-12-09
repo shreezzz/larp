@@ -569,7 +569,11 @@ pub(crate) struct HostPipeline {
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    pub(crate) name: std::sync::Arc<str>,
+    /// Where a compute pipeline's program takes the number of its first thread
+    /// group (`larp_shader::emit::USER_GROUP_BASE`): the root parameter of its
+    /// user data and the dword in it.
+    pub(crate) group_base: Option<(u32, u32)>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -884,13 +888,20 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let group_base = bound.first().and_then(|stage| {
+                let (param, _) = stage.user_data?;
+                let base = larp_shader::native::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
+                let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
+                Some((param, word.index))
+            });
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: std::sync::Arc::from(format!("{shaders:?}")),
+                group_base,
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -947,7 +958,8 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: std::sync::Arc::from(format!("{shaders:?}")),
+                group_base: None,
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1074,7 +1086,8 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: std::sync::Arc::from(format!("{shaders:?}")),
+            group_base: None,
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),

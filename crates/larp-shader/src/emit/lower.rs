@@ -2375,6 +2375,53 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// What [`set_host_max_wave`] set (in a test, what it set for its thread
+/// alone in [`TEST_HOST_WAVE`]).
+pub(crate) fn host_max_wave() -> u32 {
+    #[cfg(test)]
+    if let Some(lanes) = TEST_HOST_WAVE.get() {
+        return lanes;
+    }
+    #[cfg(test)]
+    if let Some(w32) = TEST_HOST_WAVE32.get() {
+        return if w32 { 32 } else { 64 };
+    }
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host D3D12 adapter's `dx.op.legacyF32ToF16` rounds toward zero
+/// (NVIDIA); see [`set_host_hw_f16_rtz`].
+static HOST_HW_F16_RTZ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the host D3D12 driver's `dx.op.legacyF32ToF16` rounds
+/// toward zero (NVIDIA), letting RTZ f32-to-f16 conversions lower to a
+/// hardware instruction with a small NaN payload fixup instead of the full
+/// ~30-instruction software path.
+pub fn set_host_hw_f16_rtz(on: bool) {
+    HOST_HW_F16_RTZ.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the host's widest wave, whatever [`set_host_max_wave`]
+    /// said. Both [`host_max_wave`] and [`host_uses_wave32`] read it, so they agree.
+    pub(crate) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static TEST_HW_F16_RTZ: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_host_hw_f16_rtz<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_HW_F16_RTZ.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_HW_F16_RTZ.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    f()
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2560,11 +2607,28 @@ pub fn host_uses_wave32() -> bool {
     if LANE_PAIRS.get() {
         return false;
     }
+    host_max_wave() == 32
+}
+
+/// Whether RTZ f32-to-f16 conversions lower to hardware `dx.op.legacyF32ToF16`
+/// (with RDNA2 NaN payload fixup). Controlled by [`set_host_hw_f16_rtz`] and
+/// overridable with `LARP_HW_F16_RTZ` (`0`/`1`).
+pub fn host_uses_hw_f16_rtz() -> bool {
     #[cfg(test)]
-    if let Some(wave32) = TEST_HOST_WAVE32.get() {
-        return wave32;
+    if let Some(v) = TEST_HW_F16_RTZ.with(std::cell::Cell::get) {
+        return v;
     }
-    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        std::env::var("LARP_HW_F16_RTZ")
+            .ok()
+            .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => None,
+            })
+    });
+    env.unwrap_or_else(|| HOST_HW_F16_RTZ.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -5285,6 +5349,39 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        // On NVIDIA, D3D12 `dx.op.legacyF32ToF16` rounds toward zero in a
+        // single hardware `F2F.F16.F32.RZ` instruction, matching `f16_bits`
+        // for all non-NaN inputs (zeros, normals, RTZ rounding boundaries,
+        // overflow to ±65504, infinities, f16 subnormals, and f32 denormals).
+        // Because NVIDIA canonicalizes NaNs to `0x7fff`, preserve RDNA2's
+        // sign and quieted top payload bits when `f` is NaN.
+        if rtz && host_uses_hw_f16_rtz() {
+            let hw = self.s.op(
+                c,
+                "legacyF32ToF16",
+                Attr::ReadNone,
+                self.s.t.i32,
+                130,
+                &[f],
+            );
+            let x = self.as_int(f);
+            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+            let (k13, k16, sign_mask, low10, quiet) = (
+                k(self, 13),
+                k(self, 16),
+                k(self, 0x8000),
+                k(self, 0x3FF),
+                k(self, 0x7E00),
+            );
+            let is_nan = self.s.m.cmp(c, pred::UNO, f, f);
+            let sign = self.s.m.bin(c, Bin::LShr, x, k16);
+            let sign = self.s.m.bin(c, Bin::And, sign, sign_mask);
+            let payload = self.s.m.bin(c, Bin::LShr, x, k13);
+            let payload = self.s.m.bin(c, Bin::And, payload, low10);
+            let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+            let nan = self.s.m.bin(c, Bin::Or, nan, sign);
+            return self.s.m.select(c, is_nan, nan, hw);
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
@@ -9724,9 +9821,7 @@ impl<'a> Lower<'a> {
     fn in_heap(&mut self, entry: V) -> (V, V, V) {
         let c = self.cur;
         let zero = self.s.m.i32(0);
-        let top = self.s.m.i32(31);
-        let flag = self.s.m.bin(c, Bin::LShr, entry, top);
-        let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
+        let in_heap = self.s.m.cmp(c, pred::SLT, entry, zero);
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
         let slot = self.s.m.select(c, in_heap, heap_view, entry);
         // (The shift drops the flag: offsets are below 2^32 bytes.)
@@ -16320,11 +16415,20 @@ mod int_image_load_tests {
         let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
         assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
         // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
-        // It takes the same lane, so in a wave32 program it is masked too (one
-        // `and` more): no lane of the console's wave is past 31, and it adds
-        // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
-        let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        // In a wave32 program the lane is masked to 0..=31, so no lane is past 31
+        // and the high-half count is identically 0: `#1634 FOLD` proves `lane < 32`
+        // and folds the entire high-half count (and its `waveGetLaneIndex` + `and`)
+        // away, whereas wave64 keeps `dx.op.waveGetLaneIndex` for lanes 32..=63.
+        let wave32_hi = emit_lane_number_ps(false, false, true);
+        let wave64_hi = emit_lane_number_ps(true, false, true);
+        assert!(
+            !dxil_names(&wave32_hi).iter().any(|n| n == "dx.op.waveGetLaneIndex"),
+            "wave32 high-half count should fold to 0 without reading host lane"
+        );
+        assert!(
+            dxil_names(&wave64_hi).iter().any(|n| n == "dx.op.waveGetLaneIndex"),
+            "wave64 high-half count must still read host lane for lanes 32..63"
+        );
         // The pair, low half then high half added to it, is how a 64-lane wave's
         // lane number is taken. Both instructions use the one masked lane: one
         // `and` more for the two of them.

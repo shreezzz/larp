@@ -256,11 +256,12 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
+    let compute = last.is_compute();
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).
-        crate::barriers::record_textures(list, &to);
+        crate::barriers::record_textures_for(list, &to, compute);
         buffers::record(list, &kept);
-        crate::barriers::record_textures(list, &from);
+        crate::barriers::record_textures_for(list, &from, compute);
         readbacks::record(list, &buffer_copies);
     });
     let Some(list) = list else {
