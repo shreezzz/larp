@@ -256,8 +256,6 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .map(|c| c.value)
                 .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
         }
-        // A switch of the title's (`LARP_MOTION_BLUR`).
-        Target::Field { kind: Kind::Bool, .. } => switch_value(&text),
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -1411,8 +1409,18 @@ mod tests {
     }
 
     #[test]
-    fn the_effect_switches_and_motion_blur_take_off_and_on_from_their_variables() {
-        for key in ["vignette", "film_grain", "lens_flares", "motion_blur", "hdr"] {
+    fn the_effect_rows_and_motion_blur_have_no_variable() {
+        for key in ["vignette", "film_grain", "lens_flares", "motion_blur"] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(def.env, None, "{key}");
+            assert!(env(def).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_hdr_switch_takes_off_and_on_from_its_variable() {
+        {
+            let key = "hdr";
             const VAR: &str = "LARP_TEST_CAMERA_SWITCH";
             for off in ["0", "off", " OFF ", "false", "no"] {
                 assert_eq!(from_env(key, VAR, off), Some(0.0), "{key}={off:?}");

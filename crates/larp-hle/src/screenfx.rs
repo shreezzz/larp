@@ -6,7 +6,9 @@
 //! for that frame. The one call that does it is redirected: with an effect
 //! off, its values are made the ones that do nothing before it, and when it
 //! returns they are put back, so nothing else the title does with them
-//! changes. No shader is touched, so a change shows at once.
+//! changes: the values, and the vignettes asked for, which the title is not
+//! known to ask for anew each frame (off and on again in one run has them
+//! as they were). No shader is touched, so a change shows at once.
 //!
 //! Made to do nothing:
 //! - the vignette: `postfx_vignette_intensity` 0 and the requested vignettes
@@ -84,9 +86,22 @@ static OFF: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), A
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static RETURN_STUB: AtomicUsize = AtomicUsize::new(0);
 
+/// What [`drop_vignettes`] writes over in one vignette: whether it is
+/// enabled (+0x18) and its strength (+0x30).
+type Dropped = (u64, f32);
+
+/// While the builder runs: what to put back when it returns.
+struct UnderWay {
+    /// Where the builder returns to.
+    back: u64,
+    values: Vec<(usize, f32)>,
+    /// Each table's four vignettes as the title had them, if they were
+    /// dropped.
+    vignettes: Option<[[Dropped; 4]; 2]>,
+}
+
 thread_local! {
-    /// While the builder runs: where it returns to, and the values to put back.
-    static UNDER_WAY: RefCell<(u64, Vec<(usize, f32)>)> = const { RefCell::new((0, Vec::new())) };
+    static UNDER_WAY: RefCell<UnderWay> = const { RefCell::new(UnderWay { back: 0, values: Vec::new(), vignettes: None }) };
 }
 
 /// An effect's option: `off` leaves it out; else it is as the title draws
@@ -132,17 +147,35 @@ unsafe fn put_back(values: *mut f32, saved: &mut Vec<(usize, f32)>) {
 }
 
 /// Leaves each of a table's four vignettes as an empty one: not enabled,
-/// no strength.
+/// no strength. Returns what they were, for [`restore_vignettes`].
 ///
 /// # Safety
 /// `table` is a vignette table, 0x110 bytes.
-unsafe fn drop_vignettes(table: *mut u8) {
-    for n in 0..4 {
+unsafe fn drop_vignettes(table: *mut u8) -> [Dropped; 4] {
+    let mut were = [(0, 0.0); 4];
+    for (n, was) in were.iter_mut().enumerate() {
         // SAFETY: the four entries lie inside the caller's table.
         unsafe {
             let entry = table.add(0x10 + n * 0x40);
+            *was = (entry.add(0x18).cast::<u64>().read_unaligned(), entry.add(0x30).cast::<f32>().read_unaligned());
             entry.add(0x18).cast::<u64>().write_unaligned(0);
             entry.add(0x30).cast::<f32>().write_unaligned(0.0);
+        }
+    }
+    were
+}
+
+/// A table's four vignettes as they were before [`drop_vignettes`].
+///
+/// # Safety
+/// `table` is a vignette table, 0x110 bytes.
+unsafe fn restore_vignettes(table: *mut u8, were: &[Dropped; 4]) {
+    for (n, &(enabled, strength)) in were.iter().enumerate() {
+        // SAFETY: the four entries lie inside the caller's table.
+        unsafe {
+            let entry = table.add(0x10 + n * 0x40);
+            entry.add(0x18).cast::<u64>().write_unaligned(enabled);
+            entry.add(0x30).cast::<f32>().write_unaligned(strength);
         }
     }
 }
@@ -156,20 +189,18 @@ unsafe extern "C" fn building(regs: *mut Regs) {
     if off == [false; 3] || stub == 0 {
         return;
     }
-    UNDER_WAY.with_borrow_mut(|(back, saved)| {
+    UNDER_WAY.with_borrow_mut(|under_way| {
         // SAFETY: the title's array and tables, of the build `install` checked;
         // `regs` is `callhook`'s saved registers, whose `ret` may be replaced
         // with a stub of its own.
         unsafe {
             for effect in left_out(off) {
-                neutralise(values, effect.neutral(), saved);
+                neutralise(values, effect.neutral(), &mut under_way.values);
             }
             if off[Effect::Vignette as usize] {
-                for table in VIGNETTE_TABLES {
-                    drop_vignettes((base + table) as *mut u8);
-                }
+                under_way.vignettes = Some(VIGNETTE_TABLES.map(|table| drop_vignettes((base + table) as *mut u8)));
             }
-            *back = (*regs).ret;
+            under_way.back = (*regs).ret;
             (*regs).ret = stub as u64;
         }
     });
@@ -177,12 +208,18 @@ unsafe extern "C" fn building(regs: *mut Regs) {
 
 /// The builder returned: the title's values back, and on to its caller.
 unsafe extern "C" fn built(_rax: u64, back_to: *mut u64) {
-    UNDER_WAY.with_borrow_mut(|(back, saved)| {
+    UNDER_WAY.with_borrow_mut(|under_way| {
+        let base = BASE.load(Ordering::Acquire);
         // SAFETY: what `building` kept on this thread; `back_to` is the
         // stub's slot for the return address.
         unsafe {
-            put_back((BASE.load(Ordering::Acquire) + VALUES) as *mut f32, saved);
-            *back_to = *back;
+            put_back((base + VALUES) as *mut f32, &mut under_way.values);
+            if let Some(were) = under_way.vignettes.take() {
+                for (table, were) in VIGNETTE_TABLES.into_iter().zip(&were) {
+                    restore_vignettes((base + table) as *mut u8, were);
+                }
+            }
+            *back_to = under_way.back;
         }
     });
 }
@@ -303,5 +340,20 @@ mod tests {
             assert_eq!(table[entry + 0x30..entry + 0x34], [0; 4]);
         }
         assert_eq!(table.iter().filter(|&&b| b == 0).count(), 4 * 12);
+    }
+
+    #[test]
+    fn the_vignettes_dropped_come_back_as_the_title_had_them() {
+        // Off for a frame and on again in one run (#3953's review): the
+        // title's vignettes are there again, each its own.
+        let mut table: Vec<u8> = (0..0x110u32).map(|i| (i * 7 + 1) as u8).collect();
+        let before = table.clone();
+        // SAFETY: a table's size.
+        let were = unsafe { drop_vignettes(table.as_mut_ptr()) };
+        assert_ne!(table, before);
+        assert_eq!(were[1].0, u64::from_le_bytes(before[0x68..0x70].try_into().unwrap()));
+        // SAFETY: as above.
+        unsafe { restore_vignettes(table.as_mut_ptr(), &were) };
+        assert_eq!(table, before);
     }
 }

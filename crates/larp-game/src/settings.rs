@@ -544,7 +544,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::Vignette,
         choices: SWITCH,
         when: When::Now,
-        env: Some("LARP_VIGNETTE"),
+        env: None,
     },
     Setting {
         key: "film_grain",
@@ -554,7 +554,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::FilmGrain,
         choices: SWITCH,
         when: When::Now,
-        env: Some("LARP_FILM_GRAIN"),
+        env: None,
     },
     Setting {
         key: "lens_flares",
@@ -564,7 +564,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::LensFlares,
         choices: SWITCH,
         when: When::Now,
-        env: Some("LARP_LENS_FLARES"),
+        env: None,
     },
     Setting {
         key: "scaling_mode",
@@ -609,7 +609,7 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x56C, Kind::Bool),
         choices: SWITCH,
         when: When::Reset,
-        env: Some("LARP_MOTION_BLUR"),
+        env: None,
     },
     Setting {
         key: "motion_blur_limit",
@@ -755,15 +755,14 @@ mod picture_effect_tests {
     }
 
     #[test]
-    fn the_screen_effects_are_switches_with_a_variable_each() {
-        for (key, target, var) in [
-            ("vignette", Target::Vignette, "LARP_VIGNETTE"),
-            ("film_grain", Target::FilmGrain, "LARP_FILM_GRAIN"),
-            ("lens_flares", Target::LensFlares, "LARP_LENS_FLARES"),
-        ] {
+    fn the_screen_effects_are_switches_of_the_menu_and_the_file_with_no_variable() {
+        for (key, target) in
+            [("vignette", Target::Vignette), ("film_grain", Target::FilmGrain), ("lens_flares", Target::LensFlares)]
+        {
             let s = option(key);
             assert_eq!(s.target, target);
-            assert_eq!(s.env, Some(var));
+            // F10 and settings.ini only: no variable for a look of the title's.
+            assert_eq!(s.env, None);
             assert_eq!(s.when, When::Now);
             assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
             // Left at default, the effect is as the title draws it.
@@ -773,10 +772,10 @@ mod picture_effect_tests {
     }
 
     #[test]
-    fn motion_blur_is_the_titles_own_field_and_has_a_variable() {
+    fn motion_blur_is_the_titles_own_field_and_has_no_variable() {
         let s = option("motion_blur");
         assert_eq!(s.target, Target::Field { at: 0x56C, kind: Kind::Bool });
-        assert_eq!(s.env, Some("LARP_MOTION_BLUR"));
+        assert_eq!(s.env, None);
         // A field's default is the title's value.
         assert_eq!(s.target.layer_default(), None);
     }

@@ -3,8 +3,13 @@
 //! the swap chain color space (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
 //!
 //! The settings' `hdr`, `hdr_paper_white` and `hdr_peak_nits` rows (F10 and
-//! `settings.ini`) ask for the same things as the variables; a variable
-//! wins over its row (`larp_hle::settings`).
+//! `settings.ini`) ask for the same things as the variables. A variable
+//! wins over its row, and that is decided in one place for all three:
+//! `larp_hle::settings` gives the `ask_*` functions here the variable's
+//! value where one is set, else the row's. What was asked is then taken
+//! first for all three ([`hdr_wanted`], [`nits_wanted`]); the variable is
+//! read here only with nothing asked (a value the settings do not take,
+//! the old `DARNER_*` names).
 //!
 //! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later).
 
@@ -75,6 +80,22 @@ fn asked_nits(bits: u32) -> Option<f32> {
     (bits != 0).then(|| f32::from_bits(bits))
 }
 
+/// A number of nits: what the settings ask (the variable's value where one
+/// is set, else the row's), else the variable as read here, as
+/// [`hdr_wanted`] decides on and off.
+fn nits_wanted(asked: Option<f32>, env: Option<f32>) -> Option<f32> {
+    asked.or(env)
+}
+
+/// The peak a `LARP_HDR_MAX_NITS` value gives: none for one that is not a
+/// number, else the number within 200..=10000.
+fn env_max_nits(value: Option<&str>) -> Option<f32> {
+    value
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|n| n.clamp(MAX_NITS_RANGE.0, MAX_NITS_RANGE.1))
+}
+
 /// Whether HDR10 output is on: what the settings ask (0 nothing, 1 off,
 /// 2 on), else the variable.
 fn hdr_wanted(asked: u8, env_on: bool) -> bool {
@@ -105,7 +126,11 @@ fn asked_on(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_NITS_RANGE, PAPER_WHITE_RANGE, asked_bits, asked_nits, asked_on, env_paper_white, hdr_wanted};
+    use super::{
+        HDR_ASKED, MAX_NITS_RANGE, PAPER_WHITE_RANGE, ask_hdr, asked_bits, asked_nits, asked_on, env_max_nits, env_paper_white,
+        hdr_wanted, nits_wanted,
+    };
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn the_settings_row_has_the_last_word_on_hdr_and_nothing_asked_leaves_the_variable() {
@@ -113,6 +138,46 @@ mod tests {
         assert!(hdr_wanted(0, true));
         assert!(!hdr_wanted(1, true));
         assert!(hdr_wanted(2, false));
+    }
+
+    #[test]
+    fn on_off_paper_white_and_peak_are_decided_the_same_way() {
+        // What the settings ask goes first for each (they hand over the
+        // variable's value where one is set), the variable read here last.
+        assert_eq!(nits_wanted(Some(203.0), Some(150.0)), Some(203.0));
+        assert_eq!(nits_wanted(None, Some(150.0)), Some(150.0));
+        assert_eq!(nits_wanted(None, None), None);
+        for (asked, env) in [(Some(true), false), (Some(false), true), (None, true), (None, false)] {
+            let code = match asked {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            };
+            let nits = nits_wanted(asked.map(|on| if on { 1.0 } else { 0.0 }), Some(if env { 1.0 } else { 0.0 }));
+            assert_eq!(hdr_wanted(code, env), nits == Some(1.0), "asked {asked:?}, variable {env}");
+        }
+    }
+
+    #[test]
+    fn the_peak_variable_is_a_number_within_its_range_or_nothing() {
+        assert_eq!(env_max_nits(None), None);
+        assert_eq!(env_max_nits(Some("bright")), None);
+        assert_eq!(env_max_nits(Some("NaN")), None);
+        assert_eq!(env_max_nits(Some(" 1450 ")), Some(1450.0));
+        assert_eq!(env_max_nits(Some("50")), Some(200.0));
+        assert_eq!(env_max_nits(Some("99999")), Some(10_000.0));
+    }
+
+    #[test]
+    fn the_hdr_row_is_kept_as_asked_for_the_one_read_at_the_titles_question() {
+        // `larp_hle::settings::load` asks before a title thread runs; the
+        // title's question (`display_info`) reads this once.
+        ask_hdr(Some(true));
+        assert_eq!(HDR_ASKED.load(Ordering::Relaxed), 2);
+        ask_hdr(Some(false));
+        assert_eq!(HDR_ASKED.load(Ordering::Relaxed), 1);
+        ask_hdr(None);
+        assert_eq!(HDR_ASKED.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -167,14 +232,14 @@ fn env_paper_white(value: Option<&str>) -> f32 {
 /// SDR UI paper white brightness in nits on an HDR10 output: the settings'
 /// `hdr_paper_white` row, else `LARP_HDR_PAPER_WHITE` (80..=500), else 150.
 pub fn paper_white() -> f32 {
-    if let Some(nits) = asked_nits(PAPER_WHITE_ASKED.load(Ordering::Relaxed)) {
-        return nits;
-    }
     static NITS: OnceLock<f32> = OnceLock::new();
-    *NITS.get_or_init(|| {
-        let value = std::env::var("LARP_HDR_PAPER_WHITE").or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE")).ok();
-        env_paper_white(value.as_deref())
-    })
+    let env = || {
+        *NITS.get_or_init(|| {
+            let value = std::env::var("LARP_HDR_PAPER_WHITE").or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE")).ok();
+            env_paper_white(value.as_deref())
+        })
+    };
+    asked_nits(PAPER_WHITE_ASKED.load(Ordering::Relaxed)).unwrap_or_else(env)
 }
 
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
@@ -200,6 +265,7 @@ pub fn display_info() -> Option<[f32; 3]> {
             return None;
         };
         tracing::info!(
+            asked_by = if HDR_ASKED.load(Ordering::Relaxed) == 2 { "the settings (the hdr row, or LARP_HDR through it)" } else { "the variable" },
             color_space = d.ColorSpace.0,
             min_nits = d.MinLuminance,
             max_nits = d.MaxLuminance,
@@ -213,12 +279,8 @@ pub fn display_info() -> Option<[f32; 3]> {
             );
             return None;
         }
-        let override_max = std::env::var("LARP_HDR_MAX_NITS")
-            .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .map(|n| n.clamp(MAX_NITS_RANGE.0, MAX_NITS_RANGE.1))
-            .or_else(|| asked_nits(MAX_NITS_ASKED.load(Ordering::Relaxed)));
+        let env_max = std::env::var("LARP_HDR_MAX_NITS").or_else(|_| std::env::var("DARNER_HDR_MAX_NITS")).ok();
+        let override_max = nits_wanted(asked_nits(MAX_NITS_ASKED.load(Ordering::Relaxed)), env_max_nits(env_max.as_deref()));
         let min = if d.MinLuminance > 0.0 && d.MinLuminance.is_finite() {
             d.MinLuminance
         } else {
